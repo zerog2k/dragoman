@@ -26,6 +26,7 @@ your UniFi gear.
 | **MikroTik**, RouterOS 7 | Show and change: starting point | Showing: real CRS304, CRS305, CRS309 and CRS326. Changing: a virtual switch only | [routeros](docs/routeros.md) |
 | **MikroTik**, SwOS Lite | Show and change: starting point | One real CSS610; changes on an unused port | [swos](docs/swos.md) |
 | **TP-Link** Easy Smart | Show and change: starting point | One real TL-SG108PE; changes on an unused port | [tplink](docs/tplink.md) |
+| **Netgear** ProSAFE Plus (GS108PEv2, GS116Ev2) | Show and change: starting point | Two real switches; VLAN/port changes on unused ports | [netgear_nsdp](docs/netgear-nsdp.md) |
 | **Juniper** EX and QFX (ELS) | Show and change: starting point | A virtual switch only | [junos](docs/junos.md) |
 | **Brocade, Ruckus** ICX | Show and change: starting point | Showing: a real ICX7250. Changing: a simulated switch only | [fastiron](docs/fastiron.md) |
 | **RTLPlayground** (RTL8372/RTL8373) | Show and change: starting point | Showing: two real POE-2G040210GSM (PoE needs PR #1116). Changing: mock only | [rtlplayground](docs/rtlplayground.md) |
@@ -78,7 +79,7 @@ and take a backup. This example is for MikroTik RouterOS.
    ```
 
    For another switch, copy its file instead: `switch-a.env` (Catalyst), `mikrotik-swos.env`, `tplink.env`, `juniper.env`,
-   `icx.env`, `edgeswitch.env`, `horaco.env`, `rtlplayground.env` or `snmp.env`.
+   `icx.env`, `edgeswitch.env`, `horaco.env`, `rtlplayground.env`, `snmp.env` or `netgear_nsdp.env`.
 
 2. Edit the files:
    - `switch.env`: the switch's address, login name, ports and uplink. Change the last three bytes of `DEVICE_MAC`: it must be
@@ -123,34 +124,34 @@ On anything but the RTL9302D, read [Using it on another switch](docs/switch.md#u
 
 What you can set from UniFi. The show-only switches are left out.
 
-| | OpenWrt | Catalyst | RouterOS | SwOS Lite | TP-Link | Horaco | Juniper | EdgeSwitch | ICX | RTLPlayground |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Port names | ✅ | ✅ | ✅ | ✅ | – | – | ✅ | ✅ | ✅ | ✅ |
-| Port speed | ✅ | ✅ | – | – | – | some | – | ✅ | – | – |
-| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | some | ✅ | ✅ | ✅ | – |
-| Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ | – |
-| Loop protection | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ | – |
-| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | some | – | ✅ | – | – |
-| IGMP snooping | ✅ | ✅ | ✅ | – | – | some | – | ✅ | ✅ | – |
-| Port isolation | ✅ | ✅ | – | – | – | some | – | ✅ | ✅ | – |
-| Port mirroring | ✅ | ✅ | – | – | – | some | – | – | – | – |
-| Storm control | ✅ | ✅ | – | – | – | some | – | ✅ | – | – |
-| Egress rate limits | ✅ | ✅ | – | – | – | some | – | ✅ | – | – |
-| Jumbo frames | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| DHCP snooping | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| Port security | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| Blocked clients | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| ACL rules by IP address | ✅ | ✅ | – | – | – | – | – | – | – | – |
-| ACL rules by MAC address | ✅ | – | – | – | – | – | – | – | – | – |
-| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – | – | – | – |
-| QoS profiles | opt-in | – | – | – | – | – | – | – | – | – |
-| PoE | untested | – | untested | – | – | – | – | untested | untested | untested |
-| Reset port counters | ✅ | ✅ | ✅ | – | – | some | ✅ | ✅ | ✅ | – |
-| Restart the switch | opt-in | opt-in | opt-in | – | – | some | opt-in | opt-in | – | – |
+| | OpenWrt | Catalyst | RouterOS | SwOS Lite | TP-Link | Horaco | Juniper | EdgeSwitch | ICX | RTLPlayground | Netgear NSDP |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Port on or off | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | GS116 only |
+| Port names | ✅ | ✅ | ✅ | ✅ | – | – | ✅ | ✅ | ✅ | ✅ | – |
+| Port speed | ✅ | ✅ | – | – | – | some | – | ✅ | – | – | – |
+| Spanning tree | ✅ | ✅ | ✅ | ✅ | – | some | ✅ | ✅ | ✅ | – | – |
+| Edge ports, BPDU guard | ✅ | ✅ | ✅ | – | – | – | ✅ | – | ✅ | – | – |
+| Loop protection | ✅ | ✅ | ✅ | – | – | – | – | – | ✅ | – | – |
+| Link aggregation (LACP) | opt-in | ✅ | ✅ | – | – | some | – | ✅ | – | – | – |
+| IGMP snooping | ✅ | ✅ | ✅ | – | – | some | – | ✅ | ✅ | – | – |
+| Port isolation | ✅ | ✅ | – | – | – | some | – | ✅ | ✅ | – | – |
+| Port mirroring | ✅ | ✅ | – | – | – | some | – | – | – | – | – |
+| Storm control | ✅ | ✅ | – | – | – | some | – | ✅ | – | – | – |
+| Egress rate limits | ✅ | ✅ | – | – | – | some | – | ✅ | – | – | – |
+| Jumbo frames | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| DHCP snooping | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| Port security | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| Blocked clients | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| 802.1X with RADIUS | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| Voice VLAN (LLDP-MED) | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| ACL rules by IP address | ✅ | ✅ | – | – | – | – | – | – | – | – | – |
+| ACL rules by MAC address | ✅ | – | – | – | – | – | – | – | – | – | – |
+| Routing, static routes, DHCP server | opt-in | ✅ | – | – | – | – | – | – | – | – | – |
+| QoS profiles | opt-in | – | – | – | – | – | – | – | – | – | – |
+| PoE | untested | – | untested | – | – | – | – | untested | untested | untested | – |
+| Reset port counters | ✅ | ✅ | ✅ | – | – | some | ✅ | ✅ | ✅ | – | – |
+| Restart the switch | opt-in | opt-in | opt-in | – | – | some | opt-in | opt-in | – | – | – |
 
 ✅ built in · **some** on the models and firmwares its guide names · **opt-in** off until you turn it on in the settings · **untested** written, never run on a switch · – not
 available

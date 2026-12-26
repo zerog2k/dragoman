@@ -12,7 +12,7 @@ repository's GitHub container registry for every `v*` tag (`.github/workflows/ci
 the folder, fill in the files, `docker compose up -d`, check the log for the commands the agent would send (it starts
 with `CISCO_APPLY=0`), then adopt each device in the controller. For another switch, start from its settings file in the same
 folder: `mikrotik.env`, `mikrotik-swos.env`, `tplink.env`, `horaco.env`, `rtlplayground.env`, `juniper.env`,
-`icx.env`, `edgeswitch.env` or `snmp.env`.
+`icx.env`, `edgeswitch.env`, `snmp.env` or `netgear_nsdp.env`.
 
 ## The image
 
@@ -93,10 +93,15 @@ the host's own.
 
 A real-hardware backend also needs a route to the switch's management address (`CISCO_HOST`: HTTPS for RESTCONF and
 SSH for the CLI; `ROUTEROS_HOST`: HTTPS; `SWOS_HOST`, `TPLINK_HOST`, `HORACO_HOST` and `RTLP_HOST`: HTTP; `JUNOS_HOST`, `FASTIRON_HOST` and `EDGESWITCH_HOST`: SSH;
-`SNMP_HOST`: UDP 161) and, with `CONTROLLER_URL`, HTTPS to the controller's API. Manage a Catalyst out of band, through
+`SNMP_HOST`: UDP 161; `NETGEAR_NSDP_HOST`: UDP 63322 outbound with replies to local UDP 63321, which the container binds) and, with `CONTROLLER_URL`, HTTPS to the controller's API. Manage a Catalyst out of band, through
 its management port (GigabitEthernet0/0 in Mgmt-vrf, as `cisco/base-config.txt` sets it): nothing the agent writes is
 on that path. Managed in band (through an SVI), the agent does not offer routing on it and keeps SSH and HTTPS to
 the management address open in its ACL, so no UniFi setting can cut it off (`docs/cisco.md`, "Management").
+
+NSDP is not isolated by VLAN on the switch (confirmed on hardware): reads work from any port, and writes work from
+any port once the password is known. Keep the agent on a dedicated management VLAN so its own credential-bearing
+NSDP writes stay on trusted links; the VLAN does not stop other ports from reading the switch. See
+`docs/netgear-nsdp.md`, "Safety and the management network".
 
 ## Secrets
 
@@ -106,6 +111,7 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 | Setting | What |
 |---|---|
 | `CISCO_PW`, `ROUTEROS_PW`, `SWOS_PW`, `TPLINK_PW`, `HORACO_PW`, `RTLP_PW`, `JUNOS_PW`, `FASTIRON_PW`, `EDGESWITCH_PW` | the switch's login |
+| `NETGEAR_NSDP_PW` | the switch's admin password; it is XOR-obfuscated on the wire (not encrypted), and is required even in a dry run |
 | `FASTIRON_ENABLE_PW`, `EDGESWITCH_ENABLE_PW` | an ICX's or an EdgeSwitch's `enable` password, if it asks for one |
 | `SNMP_COMMUNITY` | the switch's read-only SNMP community |
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
@@ -137,7 +143,7 @@ the two differ or when the code reads a variable that is not in it.
 |---|---|---|---|
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
-| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`) or `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T, `docs/snmp.md`). |
+| `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T, `docs/snmp.md`) or `netgear_nsdp` (a Netgear ProSAFE Plus switch over NSDP, `docs/netgear-nsdp.md`). |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). It also picks the bootloader, board revision and manufacturer reported (`docs/protocol.md`, "Hardware identity"). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |
@@ -221,6 +227,13 @@ the two differ or when the code reads a variable that is not in it.
 | `TPLINK_UPLINK` | required | tplink | Port number of the uplink: its untagged VLAN and link are never changed. |
 | `TPLINK_PROTECT` | unset | tplink | Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole (`docs/tplink.md`, "Where the agent may run"). |
 | `TPLINK_APPLY` | `0` | tplink | `1` applies the translated config; `0` only logs what differs. |
+| `NETGEAR_NSDP_HOST` | required | netgear_nsdp | The switch's management address. |
+| `NETGEAR_NSDP_PORT` | `63322` | netgear_nsdp | The switch's NSDP UDP port (63322). |
+| `NETGEAR_NSDP_CLIENT_PORT` | `63321` | netgear_nsdp | The local UDP port bound for NSDP requests/replies (63321). One agent per host/port. |
+| `NETGEAR_NSDP_PW` | required | netgear_nsdp | The switch's admin password (read-only runs require it too). It is XOR-obfuscated on the wire; keep it in an env file. |
+| `NETGEAR_NSDP_UPLINK` | required | netgear_nsdp | Port number of the uplink: its link and untagged VLAN are never changed. |
+| `NETGEAR_NSDP_PROTECT` | unset | netgear_nsdp | Ports the agent must never change, e.g. `3,5-7`: a config that would change anything on one is refused whole. |
+| `NETGEAR_NSDP_APPLY` | `0` | netgear_nsdp | `1` applies the translated config; `0` only logs what differs. |
 | `HORACO_HOST` | required | horaco | The switch's management address. |
 | `HORACO_PORT` | `80` | horaco | The port of its web page (HTTP only). |
 | `HORACO_USER` | required | horaco | Its login, usually `admin`. |

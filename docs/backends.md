@@ -19,6 +19,7 @@ These exist; each guide says what it has run on.
 | `junos` | Juniper EX and QFX | `junos.py` | `docs/junos.md` |
 | `fastiron` | Brocade and Ruckus ICX | `fastiron.py`, `fastiron_plan.py` | `docs/fastiron.md` |
 | `edgeswitch` | Ubiquiti EdgeSwitch | `edgeswitch.py`, `edgeswitch_plan.py` | `docs/edgeswitch.md` |
+| `netgear_nsdp` | Netgear ProSAFE Plus (GS108PEv2, GS116Ev2) | `netgear_nsdp.py` | `docs/netgear-nsdp.md` |
 | `snmp` | others, read-only; a Netgear GS348T can be changed | `snmp.py`, `gs348t.py` | `docs/snmp.md`, `docs/gs348t.md` |
 
 ## The interface
