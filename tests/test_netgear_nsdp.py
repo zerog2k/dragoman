@@ -62,12 +62,19 @@ class FakeNsdp:
 
     def __init__(self, model=MODEL_108, password="password", mode=4, ports=None, max_vlans=None,
                  vlans=None, pvids=None, admin=None, lags=None, links=None, plus_utility=True,
-                 auth_flags=None, igmp_vid=1, igmp_enabled=1, drop_reads=0, fdb=None, active_image=1):
+                 auth_flags=None, igmp_vid=1, igmp_enabled=1, drop_reads=0, fdb=None, active_image=1,
+                 port_names=None):
         self.model = model
         self.password = password
         self.active_image = active_image
         self.ports = ports if ports is not None else (16 if model in (MODEL_116, MODEL_JGS) else 8)
         self.fdb = list(fdb) if fdb is not None else None  # None: TLV 0x0015 unsupported (stock)
+        if port_names is None:
+            self.port_names = None  # None: TLV 0xB000 unsupported (stock/p2)
+        elif isinstance(port_names, dict):
+            self.port_names = dict(port_names)
+        else:
+            self.port_names = list(port_names)
         self.max_vlans = max_vlans if max_vlans is not None else (100 if model in (MODEL_116, MODEL_JGS) else 32)
         self.mac = MAC_116 if model in (MODEL_116, MODEL_JGS) else MAC_108
         self.mode = mode
@@ -128,6 +135,18 @@ class FakeNsdp:
         out = struct.pack(">HH", next_start, len(page))
         for iftype, ifid, vid, mac in page:
             out += struct.pack(">BBH6s", iftype, ifid, vid, bytes(mac))
+        return out
+
+    def _port_name_tlvs(self):
+        """Encode one TLV 0xB000 per port 1..ports from self.port_names (dict or list)."""
+        out = b""
+        for port in range(1, self.ports + 1):
+            if isinstance(self.port_names, dict):
+                name = self.port_names.get(port, "")
+            else:
+                name = self.port_names[port - 1] if port - 1 < len(self.port_names) else ""
+            raw = bytes(name) if isinstance(name, (bytes, bytearray)) else str(name).encode("utf-8")
+            out += nsdp.build_tlv(nsdp.PORT_NAME_TAG, bytes((port,)) + raw)
         return out
 
     def _tag_value(self, tag, req_value=b""):
@@ -224,6 +243,10 @@ class FakeNsdp:
                 return nsdp.RESULT_TLV, b""
             return 0, b"".join(nsdp.build_tlv(0x9400, bytes((p, *self.admin[p])))
                                for p in range(1, self.ports + 1))
+        if tag == nsdp.PORT_NAME_TAG:
+            if self.model == MODEL_108 or self.port_names is None:
+                return nsdp.RESULT_TLV, b""
+            return 0, self._port_name_tlvs()
         if tag == 0x0c00:
             return 0, b"".join(nsdp.build_tlv(0x0c00, bytes((p, self.links.get(p, 0), 0)))
                                for p in range(1, self.ports + 1))
@@ -259,7 +282,7 @@ class FakeNsdp:
                 return
             if result != 0:
                 return self._reply(addr, 2, seq, result, nsdp.END_MARKER, blamed=tag)
-            if tag in (0x2800,) or tag in (0x3000, 0x8800, 0x9400, 0x0c00, 0x1000):
+            if tag in (0x2800,) or tag in (0x3000, 0x8800, 0x9400, 0x0c00, 0x1000, nsdp.PORT_NAME_TAG):
                 pieces.append(value)
             else:
                 pieces.append(self._encode(tag, value))
@@ -504,6 +527,49 @@ class CodecTest(unittest.TestCase):
         self.assertIn(62, bits116)
         self.assertNotIn(16, bits116)
 
+    def test_decode_port_names_snapshot_and_normalization(self):
+        values = [
+            bytes((3,)) + b"office-ap",
+            bytes((1,)) + b"uplink",
+            bytes((2,)),
+            bytes((4,)) + "  caf\u00e9\x01\x7f\t ".encode("utf-8"),
+            bytes((5,)) + b"uplink\x00ignored",
+            bytes((6,)) + b"a" * 63,
+            bytes((7,)) + b"  trim me  ",
+            bytes((8,)) + b"\xffbad",
+        ]
+        got = nsdp.decode_port_names(values, 8)
+        self.assertEqual(set(got), set(range(1, 9)))
+        self.assertEqual(got[1], "uplink")
+        self.assertEqual(got[2], "")
+        self.assertEqual(got[3], "office-ap")
+        self.assertEqual(got[4], "caf\u00e9")
+        self.assertEqual(got[5], "uplink")
+        self.assertEqual(got[6], "a" * 63)
+        self.assertEqual(got[7], "trim me")
+        self.assertEqual(got[8], "\ufffdbad")
+        self.assertEqual(len(values[5]), nsdp.PORT_NAME_MAX_VALUE)
+
+    def test_decode_port_names_rejects_incomplete_and_invalid(self):
+        for ports in (0, -1):
+            with self.subTest(ports=ports), self.assertRaises(ValueError):
+                nsdp.decode_port_names([], ports)
+        good = [bytes((p,)) for p in range(1, 9)]
+        with self.assertRaisesRegex(ValueError, "expected 8 port-name records, got 7"):
+            nsdp.decode_port_names(good[:7], 8)
+        with self.assertRaisesRegex(ValueError, "expected 8 port-name records, got 9"):
+            nsdp.decode_port_names(good + [bytes((1,))], 8)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            nsdp.decode_port_names([b""] + good[1:], 8)
+        with self.assertRaisesRegex(ValueError, "longer than 64"):
+            nsdp.decode_port_names([bytes((1,)) + b"a" * 64] + good[1:], 8)
+        with self.assertRaisesRegex(ValueError, "port 0"):
+            nsdp.decode_port_names([bytes((0,))] + good[1:], 8)
+        with self.assertRaisesRegex(ValueError, "port 9"):
+            nsdp.decode_port_names(good[:7] + [bytes((9,))], 8)
+        with self.assertRaisesRegex(ValueError, "duplicate port-name record for port 1"):
+            nsdp.decode_port_names([bytes((1,)), bytes((1,))] + good[2:], 8)
+
     def test_fdb_page_decode_and_limits(self):
         macs = [bytes.fromhex(f"02000000{i:04x}") for i in range(1, 8)]
         records = [(1, 3, 120, macs[0]), (2, 1, 1, macs[1])]
@@ -601,11 +667,13 @@ class CodecTest(unittest.TestCase):
         self.assertTrue(nsdp.PROFILES[MODEL_116].lag)
         self.assertTrue(nsdp.PROFILES[MODEL_116].fdb)
         self.assertFalse(nsdp.PROFILES[MODEL_108].fdb)
+        self.assertFalse(nsdp.PROFILES[MODEL_108].port_names)
+        self.assertTrue(nsdp.PROFILES[MODEL_116].port_names)
         self.assertEqual(nsdp.PROFILES[MODEL_116].type_only_empty_tags, frozenset())
         jgs = nsdp.PROFILES[MODEL_JGS]
         self.assertEqual((jgs.ports, jgs.max_vlans, jgs.auth, jgs.plus_utility_gate,
-                          jgs.port_admin, jgs.lag, jgs.fdb),
-                         (16, 100, "auth-v2", True, True, True, True))
+                          jgs.port_admin, jgs.lag, jgs.fdb, jgs.port_names),
+                         (16, 100, "auth-v2", True, True, True, True, True))
 
     def test_fixtures_are_sanitized(self):
         raw = open(os.path.join(tests.util.FIXTURES, "netgear_nsdp", "GS108PEv2.json")).read().lower()
@@ -666,6 +734,15 @@ class ClientTest(unittest.TestCase):
         f116.plus_utility = False
         with self.assertRaisesRegex(ValueError, "Plus Utility"):
             c116.read([0x0c00])
+
+    def test_nsdp_error_carries_result_and_blamed(self):
+        f108 = self.fake(model=MODEL_108)
+        c108 = self.client(f108, type_only_tags=nsdp.TYPE_ONLY_EMPTY_TAGS)
+        with self.assertRaises(nsdp.NsdpError) as cm:
+            c108.read([0x0015])
+        self.assertIsInstance(cm.exception, ValueError)
+        self.assertEqual((cm.exception.result, cm.exception.blamed), (nsdp.RESULT_TLV, 0x0015))
+        self.assertIn("TLV 0x0015 not supported by this switch", str(cm.exception))
 
     def test_read_with_value_and_fdb_retry(self):
         f = self.fake(model=MODEL_116, fdb=[(1, 3, 120, bytes.fromhex("020000000001"))])
@@ -1205,6 +1282,235 @@ class BackendTest(unittest.TestCase):
                          [{"mac": "02:00:00:00:00:01", "vlan": 1, "static": False, "age": 0}])
         self.assertTrue(b._profile.fdb)
 
+    # --- port names (TLV 0xB000) ----------------------------------------------------------------------------------
+    def test_read_state_gs116_port_names_standalone_request_and_uses_names(self):
+        names = {1: "uplink", 2: "office-ap", 3: "", 4: "lab-port"}
+        b = self.start(model=MODEL_116, port_names=names)
+        b.tick()
+        rows = b.table()
+        self.assertEqual(len(rows), 16)
+        self.assertEqual([r["name"] for r in rows[:4]], ["uplink", "office-ap", "Port 3", "lab-port"])
+        self.assertEqual([r["name"] for r in rows[4:]], [f"Port {i}" for i in range(5, 17)])
+        self.assertEqual([r["port_idx"] for r in rows], list(range(1, 17)))
+        probes = [r for r in self.fake.requests if nsdp.PORT_NAME_TAG in r.get("tags", [])]
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["tlvs"], [(nsdp.PORT_NAME_TAG, b"")])
+        self.assertEqual(probes[0]["tags"], [nsdp.PORT_NAME_TAG])
+
+    def test_read_state_counters_and_links_stay_fresh_with_port_names(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink"})
+        b.tick()
+        rows = b.table()
+        self.assertEqual((rows[0]["up"], rows[0]["speed"], rows[0]["rx_bytes"], rows[0]["tx_bytes"],
+                          rows[0]["rx_errors"]), (True, 1000, 1000, 2000, 6000))
+        self.assertEqual(rows[0]["name"], "uplink")
+        self.fake.links[1] = 0
+        b._read_t = 0
+        b.tick()
+        rows2 = b.table()
+        self.assertEqual((rows2[0]["up"], rows2[0]["speed"]), (False, 0))
+        self.assertEqual(rows2[0]["name"], "uplink")
+        self.assertEqual((rows2[0]["rx_bytes"], rows2[0]["tx_bytes"], rows2[0]["rx_errors"]),
+                         (1000, 2000, 6000))
+        self.assertFalse(b.table_stale)
+
+    def test_read_state_gs116_port_names_unsupported_logged_once(self):
+        b = self.start(model=MODEL_116)  # FakeNsdp port_names=None: stock/p2 answers 0x0300
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            b.tick()
+            rows = b.table()
+            rows2 = b.read_state()[0]
+        self.assertEqual([r["name"] for r in rows], [f"Port {i}" for i in range(1, 17)])
+        self.assertEqual([r["name"] for r in rows2], [f"Port {i}" for i in range(1, 17)])
+        notes = [line for line in logs.output if "port names TLV 0xB000" in line]
+        self.assertEqual(len(notes), 1, logs.output)
+        self.assertIn("not available", notes[0])
+        self.assertIn("using port numbers", notes[0])
+        probes = [r for r in self.fake.requests if nsdp.PORT_NAME_TAG in r.get("tags", [])]
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["tlvs"], [(nsdp.PORT_NAME_TAG, b"")])
+        self.assertEqual(self.fake.wrong_tokens, 0)
+        self.assertEqual(self.fake.op3, [])
+        self.assertFalse(b.client.auth_blocked)
+
+    def test_gs108_never_queries_port_names(self):
+        b = self.start(model=MODEL_108, port_names={1: "uplink"})
+        b.tick()
+        self.assertEqual([r["name"] for r in b.table()], [f"Port {i}" for i in range(1, 9)])
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests))
+
+    def test_jgs516pe_reads_port_names(self):
+        b = self.start(model=MODEL_JGS, port_names={1: "uplink", 16: "office-ap"})
+        b.tick()
+        rows = b.table()
+        self.assertEqual((rows[0]["name"], rows[15]["name"], rows[1]["name"]),
+                         ("uplink", "office-ap", "Port 2"))
+        probes = [r for r in self.fake.requests if nsdp.PORT_NAME_TAG in r.get("tags", [])]
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0]["tlvs"], [(nsdp.PORT_NAME_TAG, b"")])
+
+    def test_unknown_model_never_queries_port_names(self):
+        b = self.start(model="GS999Ev9", port_names={1: "uplink"})
+        b.tick()
+        rows = b.table()
+        self.assertEqual(len(rows), 8)
+        self.assertEqual([r["name"] for r in rows], [f"Port {i}" for i in range(1, 9)])
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests))
+
+    def test_read_state_port_names_incomplete_reply_keeps_last_snapshot(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink", 2: "office-ap"})
+        rows = b.read_state()[0]
+        self.assertEqual((rows[0]["name"], rows[1]["name"]), ("uplink", "office-ap"))
+        orig = self.fake._tag_value
+
+        def missing(tag, req_value=b""):
+            if tag == nsdp.PORT_NAME_TAG:
+                return 0, b""  # no 0xB000 TLV in the reply at all
+            return orig(tag, req_value)
+
+        self.fake._tag_value = missing
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            rows2 = b.read_state()[0]
+            rows3 = b.read_state()[0]
+        self.assertEqual([r["name"] for r in rows2[:2]], ["uplink", "office-ap"])
+        self.assertEqual([r["name"] for r in rows3[:2]], ["uplink", "office-ap"])
+        notes = [line for line in logs.output if "cannot read port names TLV 0xB000" in line]
+        self.assertEqual(len(notes), 1, logs.output)
+        self.assertIn("expected 16 port-name records, got 0", notes[0])
+
+    def test_read_state_port_names_incomplete_before_first_success_uses_fallback(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink"})
+        orig = self.fake._tag_value
+        partial = b"".join(nsdp.build_tlv(nsdp.PORT_NAME_TAG, bytes((p,)) + b"x") for p in range(1, 16))
+
+        def incomplete(tag, req_value=b""):
+            if tag == nsdp.PORT_NAME_TAG:
+                return 0, partial
+            return orig(tag, req_value)
+
+        self.fake._tag_value = incomplete
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            rows = b.read_state()[0]
+        self.assertEqual([r["name"] for r in rows], [f"Port {i}" for i in range(1, 17)])
+        self.assertIn("expected 16 port-name records, got 15", "\n".join(logs.output))
+        self.fake._tag_value = orig
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs2:
+            rows2 = b.read_state()[0]
+        self.assertEqual((rows2[0]["name"], rows2[1]["name"]), ("uplink", "Port 2"))
+        self.assertIn("port names TLV 0xB000 reads work again", "\n".join(logs2.output))
+
+    def test_read_state_port_names_timeout_keeps_names_without_stale_and_recovers(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink", 2: "office-ap"})
+        b.tick()
+        self.assertEqual(b.table()[0]["name"], "uplink")
+        orig = self.fake._tag_value
+        dropped = {"done": False}
+
+        def silent_once(tag, req_value=b""):
+            if tag == nsdp.PORT_NAME_TAG and not dropped["done"]:
+                dropped["done"] = True
+                return "silent", b""
+            return orig(tag, req_value)
+
+        self.fake._tag_value = silent_once
+        b.client.timeout = 0.05
+        b.client.read_retries = 0
+        b._read_t = 0
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            b.tick()
+        self.assertFalse(b.table_stale)
+        self.assertEqual((b.table()[0]["name"], b.table()[1]["name"]), ("uplink", "office-ap"))
+        self.assertIn("cannot read port names TLV 0xB000", "\n".join(logs.output))
+        self.assertIn("no NSDP reply", "\n".join(logs.output))
+        self.fake._tag_value = orig
+        b._read_t = 0
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs2:
+            b.tick()
+        self.assertFalse(b.table_stale)
+        self.assertEqual(b.table()[0]["name"], "uplink")
+        self.assertIn("port names TLV 0xB000 reads work again", "\n".join(logs2.output))
+
+    def test_read_state_port_names_rename_and_clear_update_rows(self):
+        b = self.start(model=MODEL_116, port_names={1: "old-name", 2: "office-ap"})
+        rows = b.read_state()[0]
+        self.assertEqual((rows[0]["name"], rows[1]["name"]), ("old-name", "office-ap"))
+        self.fake.port_names = {1: "uplink", 2: ""}
+        rows2 = b.read_state()[0]
+        self.assertEqual((rows2[0]["name"], rows2[1]["name"]), ("uplink", "Port 2"))
+
+    def test_read_state_port_names_command_error_is_transient_and_retried(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink"})
+        orig = self.fake._tag_value
+
+        def command_error(tag, req_value=b""):
+            if tag == nsdp.PORT_NAME_TAG:
+                return nsdp.RESULT_COMMAND, b""
+            return orig(tag, req_value)
+
+        self.fake._tag_value = command_error
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            rows = b.read_state()[0]
+        self.assertEqual([r["name"] for r in rows[:2]], ["Port 1", "Port 2"])
+        self.assertIn("cannot read port names TLV 0xB000", "\n".join(logs.output))
+        self.fake._tag_value = orig
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs2:
+            rows2 = b.read_state()[0]
+        self.assertEqual(rows2[0]["name"], "uplink")
+        self.assertIn("port names TLV 0xB000 reads work again", "\n".join(logs2.output))
+        probes = [r for r in self.fake.requests if nsdp.PORT_NAME_TAG in r.get("tags", [])]
+        self.assertEqual(len(probes), 2)
+
+    def test_read_state_port_names_probe_restores_switch_mac(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink"})
+        rows = b.read_state()[0]
+        self.assertEqual(rows[0]["name"], "uplink")
+        self.assertEqual(b.client.switch_mac, MAC_116)
+        orig = self.fake._tag_value
+        fake_mac = bytes.fromhex("02ffffffffff")
+
+        def poisoned(tag, req_value=b""):
+            result, value = orig(tag, req_value)
+            if tag == nsdp.PORT_NAME_TAG:
+                return 0, nsdp.build_tlv(0x0004, fake_mac) + value
+            return result, value
+
+        self.fake._tag_value = poisoned
+        rows2 = b.read_state()[0]
+        self.assertEqual(rows2[0]["name"], "uplink")
+        self.assertEqual(b.client.switch_mac, MAC_116)
+
+        b2 = self.start(model=MODEL_116, port_names={1: "uplink"})
+        b2._identify()
+        orig_read = b2.client.read
+
+        def tamper_then_timeout(tags, type_only_tags=None):
+            if list(tags) == [nsdp.PORT_NAME_TAG]:
+                b2.client.switch_mac = fake_mac
+                raise TimeoutError("probe timed out")
+            return orig_read(tags, type_only_tags=type_only_tags)
+
+        b2.client.read = tamper_then_timeout
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO"):
+            rows3 = b2.read_state()[0]
+        self.assertEqual(rows3[0]["name"], "Port 1")
+        self.assertEqual(b2.client.switch_mac, MAC_116)
+
+    def test_read_config_ignores_port_names_and_name_only_config_has_no_writes(self):
+        b = self.start(model=MODEL_116, port_names={1: "uplink", 2: "office-ap"})
+        live = b.read_config()
+        self.assertIsNone(live.ports[1].name)
+        self.assertIsNone(live.ports[2].name)
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests))
+        nets = [(1, "untagged")]
+        ports = {p: {"@1": "untagged", "pvid": 1} for p in range(1, 17)}
+        ports[1] = {**ports[1], "name": "uplink"}
+        with self.assertLogs("dragoman", "INFO") as logs:
+            self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        self.assertIn("NSDP cannot set port names", "\n".join(logs.output))
+        self.assertEqual(self.fake.op3, [])
+        self.assertFalse(any(r["op"] == 3 for r in self.fake.requests))
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests))
+
     def test_read_config_refuses_vlan_modes(self):
         for mode, word in ((0, "VLAN is disabled"), (1, "port-based"), (2, "port-based"),
                            (3, "Basic"), (5, "unknown VLAN mode")):
@@ -1270,7 +1576,7 @@ class BackendTest(unittest.TestCase):
         self.assertIsNone(out.priority)
         self.assertIsNone(out.igmp)
         self.assertTrue(any("cannot disable ports" in n for n in notes))
-        self.assertTrue(any("no port description" in n for n in notes))
+        self.assertTrue(any("NSDP cannot set port names" in n for n in notes))
 
         b116 = self.start(model=MODEL_116)
         b116._identify()

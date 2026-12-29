@@ -4,7 +4,9 @@
            VLAN engine mode (0x2000), 802.1Q VLAN table (0x2800), PVIDs (0x3000), IGMP-used VLAN (0x6800),
            LAG state (0x8800, GS116Ev2/JGS516PE), port admin (0x9400, GS116Ev2/JGS516PE), and on patched GS116Ev2/JGS516PE firmware the
            read-only FDB table (0x0015, paged with a fresh auth-v2 token from 0x0017 each page; stock firmware
-           answers TLV unsupported once, is not asked again, and mac_table stays empty)
+           answers TLV unsupported once, is not asked again, and mac_table stays empty), and on patched
+           2.6.0.50p3 firmware the read-only port-name TLV (0xB000; stock answers TLV unsupported once, is not
+           asked again, and rows use "Port N")
   write    op=3 with credential TLV first: 0x000a XOR v1 (GS108PEv2) or 0x001a auth-v2 token from a fresh
            0x0017 salt (GS116Ev2); then one of 0x2800 (VLAN membership), 0x3000 (PVID), 0x2c00 (delete VLAN),
            or 0x9400 (port enable/disable, GS116Ev2 only)
@@ -57,6 +59,8 @@ RESULT_LOCKOUT = 0x0e00
 RESULT_DISABLED = 0x0f00
 
 FDB_TAG = 0x0015
+PORT_NAME_TAG = 0xB000
+PORT_NAME_MAX_VALUE = 64  # u8 port + up to 63 description bytes
 FDB_STALE_AFTER = 180  # seconds of failed FDB reads before the last MAC table is cleared
 FDB_MAX_RECORDS = 6
 FDB_PAGE_HEADER = struct.Struct(">HH")
@@ -78,6 +82,16 @@ RESULT_MESSAGES = {
     RESULT_LOCKOUT: "NSDP authentication lockout",
     RESULT_DISABLED: "NSDP management disabled (enable Plus Utility)",
 }
+
+
+class NsdpError(ValueError):
+    """An NSDP error result code together with the TLV tag it blames."""
+
+    def __init__(self, message, result, blamed):
+        super().__init__(message)
+        self.result = result
+        self.blamed = blamed
+
 
 SPEED_MBPS = {0: 0, 1: 10, 2: 10, 3: 100, 4: 100, 5: 1000, 6: 10000}
 
@@ -327,6 +341,38 @@ def decode_admin(records, ports):
     return out
 
 
+def decode_port_names(values, ports):
+    """Decode 0xB000 values [port][description...] -> {port: display label} for every port 1..N.
+
+    Requires a complete snapshot of exactly `ports` records keyed by the port byte (not response order).
+    Descriptions ignore bytes at the first NUL, decode UTF-8 with replacement, drop non-printable
+    characters and trim whitespace; an empty description stays as "".
+    """
+    if not isinstance(ports, int) or ports < 1:
+        raise ValueError("port count must be positive")
+    values = list(values)
+    if len(values) != ports:
+        raise ValueError(f"expected {ports} port-name records, got {len(values)}")
+    out = {}
+    for raw in values:
+        raw = bytes(raw)
+        if not raw:
+            raise ValueError("port-name record is empty")
+        if len(raw) > PORT_NAME_MAX_VALUE:
+            raise ValueError(f"port-name record is longer than {PORT_NAME_MAX_VALUE} bytes: {len(raw)}")
+        port = raw[0]
+        if not 1 <= port <= ports:
+            raise ValueError(f"port-name record names port {port}, expected 1-{ports}")
+        if port in out:
+            raise ValueError(f"duplicate port-name record for port {port}")
+        text = raw[1:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        out[port] = "".join(ch for ch in text if ch.isprintable()).strip()
+    missing = [p for p in range(1, ports + 1) if p not in out]
+    if missing:
+        raise ValueError(f"missing port-name records for ports {missing}")
+    return out
+
+
 def decode_tlv_bitmap(raw8):
     """Decode the 8-byte 0x7400 supported-TLV bitmap -> 1-based bit numbers (bit N = family N*0x400)."""
     raw8 = bytes(raw8)
@@ -461,13 +507,16 @@ class ModelProfile:
     lag: bool
     type_only_empty_tags: frozenset
     fdb: bool = False
+    port_names: bool = False
 
 
 PROFILES = {
     "GS108PEv2": ModelProfile("GS108PEv2", 8, 32, "xor-v1", False, False, False, TYPE_ONLY_EMPTY_TAGS),
-    "GS116Ev2": ModelProfile("GS116Ev2", 16, 100, "auth-v2", True, True, True, frozenset(), fdb=True),
+    "GS116Ev2": ModelProfile("GS116Ev2", 16, 100, "auth-v2", True, True, True, frozenset(),
+                             fdb=True, port_names=True),
     # JGS516PE is Netgear's PoE sibling and shares the JGS516PE/GS116Ev2 firmware image; untested on its hardware.
-    "JGS516PE": ModelProfile("JGS516PE", 16, 100, "auth-v2", True, True, True, frozenset(), fdb=True),
+    "JGS516PE": ModelProfile("JGS516PE", 16, 100, "auth-v2", True, True, True, frozenset(),
+                             fdb=True, port_names=True),
 }
 
 
@@ -560,20 +609,21 @@ class NsdpClient:
             raise PermissionError(f"{self.host} locked out NSDP authentication (NETGEAR_NSDP_PW); "
                                   f"fix NETGEAR_NSDP_PW and restart the agent")
         if result == RESULT_VERSION:
-            raise ValueError("protocol version not supported")
+            raise NsdpError("protocol version not supported", result, blamed)
         if result == RESULT_COMMAND:
-            raise ValueError("TLV/command not supported in current state")
+            raise NsdpError("TLV/command not supported in current state", result, blamed)
         if result == RESULT_TLV:
-            raise ValueError(f"TLV 0x{blamed:04x} not supported by this switch")
+            raise NsdpError(f"TLV 0x{blamed:04x} not supported by this switch", result, blamed)
         if result == RESULT_LENGTH:
-            raise ValueError("TLV length error")
+            raise NsdpError("TLV length error", result, blamed)
         if result == RESULT_VALUE:
-            raise ValueError("TLV value error")
+            raise NsdpError("TLV value error", result, blamed)
         if result == RESULT_AUTH_REQUIRED:
-            raise ValueError("write rejected: authentication TLV (0x001a) is required first")
+            raise NsdpError("write rejected: authentication TLV (0x001a) is required first", result, blamed)
         if result == RESULT_DISABLED:
-            raise ValueError("NSDP management is disabled on the switch; enable Plus Utility in its web UI")
-        raise ValueError(f"NSDP request failed with result 0x{result:04x}")
+            raise NsdpError("NSDP management is disabled on the switch; enable Plus Utility in its web UI",
+                            result, blamed)
+        raise NsdpError(f"NSDP request failed with result 0x{result:04x}", result, blamed)
 
     def _read_raw(self, raw_tlvs, tags):
         last = None
@@ -706,6 +756,7 @@ def config(raw):
         enabled = True
         if raw.admin is not None and p in raw.admin:
             enabled = raw.admin[p][0] != 0
+        # Port names are display labels reported only by read_state(); never compared as config.
         ports[p] = portcfg.Port(enabled=enabled, name=None, native=native, tagged=tagged, odd="; ".join(odd))
     return portcfg.Config(ports, vlans=frozenset(raw.vlans))
 
@@ -871,6 +922,9 @@ class NetgearNsdpBackend(PolledBackend):
         self._fdb_failed_since = None
         self._fdb_stale_cleared = False
         self._fdb_unsupported = False
+        self._port_names = None
+        self._port_names_unsupported = False
+        self._port_names_note = None
         self.uplink_chassis_mac = (os.environ.get("NETGEAR_NSDP_UPLINK_CHASSIS_MAC") or "").strip().upper()
         self.uplink_port_id = (os.environ.get("NETGEAR_NSDP_UPLINK_PORT_ID") or "").strip()
         if self.uplink_chassis_mac:
@@ -1086,6 +1140,40 @@ class NetgearNsdpBackend(PolledBackend):
         self._mac_tables = tables
         return tables
 
+    def _read_port_names(self, count):
+        """Per-port display labels from TLV 0xB000 (patched GS116Ev2/JGS516PE firmware only)."""
+        if self._profile is None or not self._profile.port_names or self._port_names_unsupported:
+            return self._port_names or {}
+        saved_mac = self.client.switch_mac
+        try:
+            try:
+                tlvs = self.client.read([PORT_NAME_TAG])
+                names = decode_port_names([value for tag, value in tlvs if tag == PORT_NAME_TAG], count)
+            except NsdpError as exc:
+                if exc.result == RESULT_TLV and exc.blamed == PORT_NAME_TAG:
+                    log.info("%s: %s: port names TLV 0xB000 are not available (%s); using port numbers",
+                             self.label, self.host, exc)
+                    self._port_names_note = "unsupported"
+                    self._port_names_unsupported = True
+                    self._port_names = None
+                    return {}
+                raise
+        except polled.ERRORS as exc:
+            message = str(exc)
+            if self._port_names_note != message:
+                log.info("%s: %s: cannot read port names TLV 0xB000 (%s); %s",
+                         self.label, self.host, exc,
+                         "keeping the last port names" if self._port_names is not None else "using port numbers")
+            self._port_names_note = message
+            return self._port_names or {}
+        finally:
+            self.client.switch_mac = saved_mac
+        if self._port_names_note is not None:
+            log.info("%s: %s: port names TLV 0xB000 reads work again", self.label, self.host)
+        self._port_names_note = None
+        self._port_names = names
+        return names
+
     # --- read ---------------------------------------------------------------------------------------------------
     def read_state(self):
         self._identify()
@@ -1110,6 +1198,7 @@ class NetgearNsdpBackend(PolledBackend):
             stats = decode_stats(stat_records, count) if stat_records else [{} for _ in range(count)]
         self._links_up = frozenset(link["port"] for link in links if link["up"])
         mac_tables = self._read_fdb_tables(count)
+        names = self._read_port_names(count)
         rows = []
         for i in range(1, count + 1):
             link = links[i - 1]
@@ -1117,7 +1206,7 @@ class NetgearNsdpBackend(PolledBackend):
             counters = None
             if stats and stats[i - 1]:
                 counters = {k: stats[i - 1][k] for k in ("rx_bytes", "tx_bytes", "rx_errors")}
-            rows.append(polled.row(i, f"Port {i}", link["up"], link["speed"], False,
+            rows.append(polled.row(i, names.get(i) or f"Port {i}", link["up"], link["speed"], False,
                                    full_duplex=link["full_duplex"], enable=enabled, counters=counters,
                                    macs=mac_tables.get(i, ())))
         lldp = synthetic_lldp(self.uplink_chassis_mac, self.uplink_port_id, self.uplink, links)
@@ -1141,6 +1230,7 @@ class NetgearNsdpBackend(PolledBackend):
             raise ValueError("the switch is in 802.1Q Basic mode; set it to 802.1Q Advanced mode there first")
         if mode != 4:
             raise ValueError(f"unknown VLAN mode {mode}")
+        # Port names (0xB000) are read_state() display labels only, never queried or compared as config.
         tags = [0x2800, 0x3000, 0x6800]
         if self._profile.lag:
             tags.append(0x8800)
@@ -1172,7 +1262,7 @@ class NetgearNsdpBackend(PolledBackend):
                 notes.append(f"port {i}: this switch cannot disable ports over NSDP; left enabled")
                 port = port._replace(enabled=True)
             if port.name is not None:
-                notes.append(f"port {i}: NSDP has no port description on this model; the name is in UniFi only")
+                notes.append(f"port {i}: NSDP cannot set port names; the name is in UniFi only")
                 port = port._replace(name=None)
             ports[i] = port._replace(edge="auto", guard=False, stp=True, lag=None, loop=False)
         return want._replace(priority=None, igmp=None, ports=ports)
