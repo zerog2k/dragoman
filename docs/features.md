@@ -48,7 +48,7 @@ Catalyst is the 3850 and 3650, with IOS XE.
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | VLANs, tagged and untagged | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Port on or off | ✅ | ✅ | ✅ | – | ✅ | ✅ | GS116Ev2, JGS516PE | ✅ | ✅ |
-| Port names | ✅ | ✅ | – | – | – | ✅ | – | ✅ | ✅ |
+| Port names | ✅ | ✅ | – | – | – | ✅ | GS116Ev2, JGS516PE | ✅ | ✅ |
 | Port speed | – | – | – | – | some | – | – | – | – |
 | Spanning tree | ✅ | ✅ | – | – | some | – | – | – | – |
 | Link aggregation (LACP) | – | – | – | – | some | – | – | – | – |

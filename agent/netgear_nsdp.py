@@ -5,15 +5,17 @@
            LAG state (0x8800, GS116Ev2/JGS516PE), port admin (0x9400, GS116Ev2/JGS516PE), and on patched GS116Ev2/JGS516PE firmware the
            read-only FDB table (0x0015, paged with a fresh auth-v2 token from 0x0017 each page; stock firmware
            answers TLV unsupported once, is not asked again, and mac_table stays empty), and on patched
-           2.6.0.50p3 firmware the read-only port-name TLV (0xB000; stock answers TLV unsupported once, is not
-           asked again, and rows use "Port N")
+           2.6.0.50p3+ firmware the port-name TLV (0xB000; p3 is read-only, p4+ is read/write; stock and p2
+           answer TLV unsupported once, are not asked again, and rows use "Port N")
   write    op=3 with credential TLV first: 0x000a XOR v1 (GS108PEv2) or 0x001a auth-v2 token from a fresh
            0x0017 salt (GS116Ev2); then one of 0x2800 (VLAN membership), 0x3000 (PVID), 0x2c00 (delete VLAN),
-           or 0x9400 (port enable/disable, GS116Ev2 only)
+           0x9400 (port enable/disable, GS116Ev2 only), or on patched 2.6.0.50p4+ GS116Ev2/JGS516PE firmware
+           0xB000 (port name: [port][description], length 1 clears)
   safety   require 802.1Q Advanced VLAN mode (mode 4); never change the VLAN mode, disable or re-PVID the
            uplink, or touch protected ports; widen VLANs, move PVIDs, narrow, then delete; confirm with a
-           fresh readback and roll back to the previous raw state on mismatch; an authentication failure
-           (0x0700/0x0d00/0x0e00) blocks every later write until the agent restarts
+           fresh readback and roll back to the previous raw state on mismatch (port names restored to their
+           exact original readable ASCII bytes); an authentication failure (0x0700/0x0d00/0x0e00) blocks
+           every later write until the agent restarts
 
 Reads are unauthenticated (except the optional patched-GS116Ev2/JGS516PE FDB TLV 0x0015, which authenticates each
 page with a fresh auth-v2 token), and the switch does not enforce VLAN boundaries for NSDP. Keep the agent on the
@@ -61,6 +63,7 @@ RESULT_DISABLED = 0x0f00
 FDB_TAG = 0x0015
 PORT_NAME_TAG = 0xB000
 PORT_NAME_MAX_VALUE = 64  # u8 port + up to 63 description bytes
+PORT_NAME_MAX_LEN = 63    # description bytes, without the port byte
 FDB_STALE_AFTER = 180  # seconds of failed FDB reads before the last MAC table is cleared
 FDB_MAX_RECORDS = 6
 FDB_PAGE_HEADER = struct.Struct(">HH")
@@ -341,12 +344,40 @@ def decode_admin(records, ports):
     return out
 
 
-def decode_port_names(values, ports):
-    """Decode 0xB000 values [port][description...] -> {port: display label} for every port 1..N.
+def normalize_port_name(raw):
+    """Raw 0xB000 description bytes -> display label.
+
+    Split at the first NUL, decode UTF-8 with replacement, drop non-printable characters and trim whitespace.
+    """
+    text = bytes(raw).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    return "".join(ch for ch in text if ch.isprintable()).strip()
+
+
+def port_name_restorable(raw):
+    """Whether raw 0xB000 description bytes can be written back over NSDP so a rollback is exact.
+
+    The bytes before the first NUL must be at most 63 and every byte printable ASCII 0x20..0x7e.
+    """
+    raw = bytes(raw).split(b"\x00", 1)[0]
+    return len(raw) <= PORT_NAME_MAX_LEN and all(0x20 <= byte <= 0x7e for byte in raw)
+
+
+def clean_port_name(name):
+    """Canonical writable/compare port label: portcfg.clean_name(), truncated to 63 and cleaned again.
+
+    Returns None for a controller default name or nothing left to write.
+    """
+    cleaned = portcfg.clean_name(name or "")
+    if not cleaned:
+        return None
+    return portcfg.clean_name(cleaned[:PORT_NAME_MAX_LEN]) or None
+
+
+def decode_port_name_bytes(values, ports):
+    """Decode 0xB000 values [port][description...] -> {port: raw description bytes} for every port 1..N.
 
     Requires a complete snapshot of exactly `ports` records keyed by the port byte (not response order).
-    Descriptions ignore bytes at the first NUL, decode UTF-8 with replacement, drop non-printable
-    characters and trim whitespace; an empty description stays as "".
+    Description bytes are returned as sent, truncated at the first NUL.
     """
     if not isinstance(ports, int) or ports < 1:
         raise ValueError("port count must be positive")
@@ -365,12 +396,20 @@ def decode_port_names(values, ports):
             raise ValueError(f"port-name record names port {port}, expected 1-{ports}")
         if port in out:
             raise ValueError(f"duplicate port-name record for port {port}")
-        text = raw[1:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        out[port] = "".join(ch for ch in text if ch.isprintable()).strip()
+        out[port] = raw[1:].split(b"\x00", 1)[0]
     missing = [p for p in range(1, ports + 1) if p not in out]
     if missing:
         raise ValueError(f"missing port-name records for ports {missing}")
     return out
+
+
+def decode_port_names(values, ports):
+    """Decode 0xB000 values [port][description...] -> {port: display label} for every port 1..N.
+
+    Displays are normalized by normalize_port_name(); an empty description stays as "".
+    """
+    return {port: normalize_port_name(raw)
+            for port, raw in decode_port_name_bytes(values, ports).items()}
 
 
 def decode_tlv_bitmap(raw8):
@@ -410,6 +449,47 @@ def active_firmware_version(values):
         return raw.decode("ascii")
     except UnicodeDecodeError:
         return raw.hex()
+
+
+def active_bank_version(values):
+    """(selected bank, its firmware version) only when the identity says both unambiguously.
+
+    TLV 0x000f must be exactly b"\\x01" (A) or b"\\x02" (B), and the matching
+    0x000d/0x000e version must be present, non-empty and ASCII. Otherwise (None, None).
+    """
+    selector = values.get(0x000f)
+    if selector == b"\x01":
+        bank, tag = 1, 0x000d
+    elif selector == b"\x02":
+        bank, tag = 2, 0x000e
+    else:
+        return None, None
+    raw = values.get(tag)
+    if not raw:
+        return None, None
+    try:
+        return bank, bytes(raw).decode("ascii")
+    except UnicodeDecodeError:
+        return None, None
+
+
+def port_name_write_supported(version):
+    """Whether `version` is a patched 2.6.0.50p4+ firmware that can write TLV 0xB000.
+
+    Parses major.minor.micro.build with an optional pNN patch suffix. Patched p4+
+    images preserve the TLV 0xB000 wire format; stock firmware (no pNN) and p1-p3
+    images do not support writes.
+    """
+    if not isinstance(version, str):
+        return False
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)\.(\d+)(?:p(\d+))?", version)
+    if not match:
+        return False
+    base = tuple(int(part) for part in match.groups()[:4])
+    patch = match.group(5)
+    if patch is None:
+        return False
+    return base >= (2, 6, 0, 50) and int(patch) >= 4
 
 
 def decode_fdb_page(value):
@@ -738,6 +818,7 @@ class Raw:
     lags: list = field(default_factory=list)
     admin: Optional[dict] = None
     max_vlans: int = 1000
+    names: Optional[dict] = None
 
 
 def config(raw):
@@ -756,8 +837,14 @@ def config(raw):
         enabled = True
         if raw.admin is not None and p in raw.admin:
             enabled = raw.admin[p][0] != 0
-        # Port names are display labels reported only by read_state(); never compared as config.
-        ports[p] = portcfg.Port(enabled=enabled, name=None, native=native, tagged=tagged, odd="; ".join(odd))
+        # Names are compared only when writes are possible (raw.names is None otherwise). A label the
+        # backend cannot write back exactly (not printable ASCII <= 63 bytes) is ignored as config.
+        if raw.names is None:
+            name = None
+        else:
+            raw_name = raw.names.get(p, b"")
+            name = clean_port_name(normalize_port_name(raw_name)) if port_name_restorable(raw_name) else None
+        ports[p] = portcfg.Port(enabled=enabled, name=name, native=native, tagged=tagged, odd="; ".join(odd))
     return portcfg.Config(ports, vlans=frozenset(raw.vlans))
 
 
@@ -814,7 +901,12 @@ def _port_admin_ops(want_enabled, current_admin, port):
     return [("port_admin", port, new_speed, flow)]
 
 
-def operations(want, raw, profile=None):
+def _canonical_port_name(raw):
+    """Canonical label of raw description bytes, or None when they cannot be restored over NSDP."""
+    return clean_port_name(normalize_port_name(raw)) if port_name_restorable(raw) else None
+
+
+def operations(want, raw, profile=None, port_names=False):
     """Operations that make the switch run `want`, from the switch's current Raw."""
     old_vlans = {vid: (set(u), set(t)) for vid, (u, t) in raw.vlans.items()}
     new_vlans = target(want)
@@ -825,10 +917,22 @@ def operations(want, raw, profile=None):
         for p in range(1, raw.count + 1):
             if p in want.ports:
                 ops += _port_admin_ops(want.ports[p].enabled, raw.admin, p)
+    if port_names and raw.names is not None:
+        for p in range(1, raw.count + 1):
+            if p not in want.ports:
+                continue
+            old_raw = raw.names.get(p, b"")
+            old_name = _canonical_port_name(old_raw)
+            new_name = clean_port_name(want.ports[p].name)
+            if old_name == new_name:
+                continue
+            if not port_name_restorable(old_raw):
+                continue   # the existing label cannot be restored, so leave it alone
+            ops.append(("port_name", p, b"" if new_name is None else new_name.encode("ascii")))
     return ops
 
 
-def restore(now, raw, profile=None):
+def restore(now, raw, profile=None, port_names=False):
     """Operations that put the switch back from `now` to the saved raw state `raw`."""
     ops = moves({vid: (set(u), set(t)) for vid, (u, t) in now.vlans.items()}, dict(now.pvids),
                 {vid: (set(u), set(t)) for vid, (u, t) in raw.vlans.items()}, dict(raw.pvids), raw.count)
@@ -837,6 +941,15 @@ def restore(now, raw, profile=None):
             old, current = raw.admin.get(p), now.admin.get(p)
             if old is not None and current is not None and old != current:
                 ops.append(("port_admin", p, old[0], old[1]))
+    if port_names and raw.names is not None and now.names is not None:
+        for p in range(1, raw.count + 1):
+            old_raw = raw.names.get(p, b"")
+            if not port_name_restorable(old_raw):
+                continue
+            old_name = _canonical_port_name(old_raw)
+            now_name = _canonical_port_name(now.names.get(p, b""))
+            if old_name != now_name:
+                ops.append(("port_name", p, old_raw))
     return ops
 
 
@@ -922,8 +1035,12 @@ class NetgearNsdpBackend(PolledBackend):
         self._fdb_failed_since = None
         self._fdb_stale_cleared = False
         self._fdb_unsupported = False
+        self._active_bank = None
+        self._firmware = None
         self._port_names = None
+        self._port_name_raw = None
         self._port_names_unsupported = False
+        self._port_name_write_unsupported = False
         self._port_names_note = None
         self.uplink_chassis_mac = (os.environ.get("NETGEAR_NSDP_UPLINK_CHASSIS_MAC") or "").strip().upper()
         self.uplink_port_id = (os.environ.get("NETGEAR_NSDP_UPLINK_PORT_ID") or "").strip()
@@ -936,6 +1053,16 @@ class NetgearNsdpBackend(PolledBackend):
     @property
     def auth(self):
         return self._auth
+
+    def _port_name_write_capable(self):
+        return (self._profile is not None and self._profile.port_names
+                and not self._port_names_unsupported and not self._port_name_write_unsupported
+                and self._active_bank in (1, 2) and self._firmware
+                and port_name_write_supported(self._firmware) and self._auth == "auth-v2")
+
+    def _port_name_write_enabled(self):
+        return (self._port_name_write_capable()
+                and self._port_names is not None and self._port_name_raw is not None)
 
     # --- identity ------------------------------------------------------------------------------------------------
     def _identity_values(self):
@@ -982,6 +1109,7 @@ class NetgearNsdpBackend(PolledBackend):
             raise ValueError("the switch's NSDP MAC (TLV 0x0004) is not 6 bytes")
         self.client.switch_mac = mac
         firmware = active_firmware_version(values)
+        self._active_bank, self._firmware = active_bank_version(values)
         port_bytes = values[0x6000]
         if len(port_bytes) != 1:
             raise ValueError("the switch's port count (TLV 0x6000) is not 1 byte")
@@ -1140,24 +1268,43 @@ class NetgearNsdpBackend(PolledBackend):
         self._mac_tables = tables
         return tables
 
-    def _read_port_names(self, count):
-        """Per-port display labels from TLV 0xB000 (patched GS116Ev2/JGS516PE firmware only)."""
+    def _query_port_names(self, count):
+        """Fresh complete TLV 0xB000 snapshot -> {port: raw description bytes}, or None when unavailable.
+
+        Result 0x0300 blaming 0xB000 permanently disables the read (logged once) and returns None.
+        Other errors propagate so read_config() can fail instead of reusing stale names.
+        """
         if self._profile is None or not self._profile.port_names or self._port_names_unsupported:
-            return self._port_names or {}
+            return None
         saved_mac = self.client.switch_mac
         try:
             try:
                 tlvs = self.client.read([PORT_NAME_TAG])
-                names = decode_port_names([value for tag, value in tlvs if tag == PORT_NAME_TAG], count)
+                raw = decode_port_name_bytes([value for tag, value in tlvs if tag == PORT_NAME_TAG], count)
             except NsdpError as exc:
                 if exc.result == RESULT_TLV and exc.blamed == PORT_NAME_TAG:
-                    log.info("%s: %s: port names TLV 0xB000 are not available (%s); using port numbers",
-                             self.label, self.host, exc)
+                    if self._port_names_note != "unsupported":
+                        log.info("%s: %s: port names TLV 0xB000 are not available (%s); using port numbers",
+                                 self.label, self.host, exc)
                     self._port_names_note = "unsupported"
                     self._port_names_unsupported = True
                     self._port_names = None
-                    return {}
+                    self._port_name_raw = None
+                    return None
                 raise
+        finally:
+            self.client.switch_mac = saved_mac
+        if self._port_names_note is not None:
+            log.info("%s: %s: port names TLV 0xB000 reads work again", self.label, self.host)
+        self._port_names_note = None
+        self._port_name_raw = raw
+        self._port_names = {p: normalize_port_name(name) for p, name in raw.items()}
+        return raw
+
+    def _read_port_names(self, count):
+        """Graceful display read of TLV 0xB000 for read_state(): last snapshot on transient errors."""
+        try:
+            self._query_port_names(count)
         except polled.ERRORS as exc:
             message = str(exc)
             if self._port_names_note != message:
@@ -1165,14 +1312,7 @@ class NetgearNsdpBackend(PolledBackend):
                          self.label, self.host, exc,
                          "keeping the last port names" if self._port_names is not None else "using port numbers")
             self._port_names_note = message
-            return self._port_names or {}
-        finally:
-            self.client.switch_mac = saved_mac
-        if self._port_names_note is not None:
-            log.info("%s: %s: port names TLV 0xB000 reads work again", self.label, self.host)
-        self._port_names_note = None
-        self._port_names = names
-        return names
+        return self._port_names or {}
 
     # --- read ---------------------------------------------------------------------------------------------------
     def read_state(self):
@@ -1230,7 +1370,6 @@ class NetgearNsdpBackend(PolledBackend):
             raise ValueError("the switch is in 802.1Q Basic mode; set it to 802.1Q Advanced mode there first")
         if mode != 4:
             raise ValueError(f"unknown VLAN mode {mode}")
-        # Port names (0xB000) are read_state() display labels only, never queried or compared as config.
         tags = [0x2800, 0x3000, 0x6800]
         if self._profile.lag:
             tags.append(0x8800)
@@ -1247,23 +1386,43 @@ class NetgearNsdpBackend(PolledBackend):
         lags = decode_lag([value for tag, value in tlvs if tag == 0x8800], count) if self._profile.lag else []
         admin = decode_admin([value for tag, value in tlvs if tag == 0x9400], count) \
             if self._profile.port_admin else None
+        names = None
+        if self._port_name_write_capable():
+            # Fresh complete snapshot every read_config(); errors propagate rather than reuse a stale cache.
+            names = self._query_port_names(count)
         raw = Raw(count=count, mode=mode, vlans=vlans, pvids=pvids,
                   igmp_used_vid=igmp_vid if igmp_enabled else None, lags=lags, admin=admin,
-                  max_vlans=self.limits["max_vlan_count"])
+                  max_vlans=self.limits["max_vlan_count"], names=names)
         self._raw = raw
         return config(raw)
 
     # --- fit / refuse -------------------------------------------------------------------------------------------
     def fit(self, want, notes):
         profile = self._profile
+        names_writable = self._port_name_write_enabled()
         ports = {}
         for i, port in want.ports.items():
             if not (profile is not None and profile.port_admin) and not port.enabled:
                 notes.append(f"port {i}: this switch cannot disable ports over NSDP; left enabled")
                 port = port._replace(enabled=True)
-            if port.name is not None:
+            if port.name is not None and not names_writable:
                 notes.append(f"port {i}: NSDP cannot set port names; the name is in UniFi only")
                 port = port._replace(name=None)
+            elif names_writable:
+                wanted = clean_port_name(port.name) if port.name is not None else None
+                old_raw = (self._raw.names or {}).get(i) if self._raw and self._raw.names is not None else None
+                if old_raw is not None and not port_name_restorable(old_raw):
+                    notes.append(f"port {i}: the switch's existing port description cannot be restored over "
+                                 f"NSDP; the name is left unchanged")
+                    port = port._replace(name=None)
+                elif port.name is not None:
+                    if wanted is None:
+                        port = port._replace(name=None)
+                    elif len(port.name) > PORT_NAME_MAX_LEN or wanted != port.name:
+                        if len(port.name) > PORT_NAME_MAX_LEN:
+                            notes.append(f"port {i}: NSDP port names are limited to {PORT_NAME_MAX_LEN} "
+                                         f"characters; truncated to {wanted!r}")
+                        port = port._replace(name=wanted)
             ports[i] = port._replace(edge="auto", guard=False, stp=True, lag=None, loop=False)
         return want._replace(priority=None, igmp=None, ports=ports)
 
@@ -1300,6 +1459,15 @@ class NetgearNsdpBackend(PolledBackend):
         if kind == "port_admin":
             _, port, speed, flow = op
             return 0x9400, bytes((port, speed, flow))
+        if kind == "port_name":
+            _, port, raw_name = op
+            raw_name = bytes(raw_name)
+            if not port_name_restorable(raw_name):
+                raise ValueError(f"port {port}: port name is not printable ASCII of at most "
+                                 f"{PORT_NAME_MAX_LEN} bytes")
+            if not 1 <= port <= count:
+                raise ValueError(f"port {port}: not in 1-{count}")
+            return PORT_NAME_TAG, bytes((port,)) + raw_name
         raise ValueError(f"unknown NSDP planner operation {kind!r}")
 
     def _log_op(self, op):
@@ -1317,12 +1485,18 @@ class NetgearNsdpBackend(PolledBackend):
         elif kind == "port_admin":
             _, port, speed, flow = op
             log.info("translator:   TLV 0x9400 port=%d speed=%d flow=%d", port, speed, flow)
+        elif kind == "port_name":
+            _, port, raw_name = op
+            log.info("translator:   TLV 0xb000 port=%d name=%r", port, bytes(raw_name).decode("ascii"))
 
     def _send_op(self, op, count):
         tag, value = self._encode_op(op, count)
         if tag == 0x9400:
             if self._profile is None or not self._profile.port_admin:
                 raise ValueError("port admin TLV 0x9400 is not supported on this model")
+        elif tag == PORT_NAME_TAG:
+            if not self._port_name_write_enabled():
+                raise ValueError("port name TLV 0xB000 is not writable on this switch")
         elif tag not in (0x2800, 0x2c00, 0x3000):
             raise ValueError(f"refusing to send unhandled NSDP TLV 0x{tag:04x}")
         self._log_op(op)
@@ -1330,6 +1504,14 @@ class NetgearNsdpBackend(PolledBackend):
             self.client.write([(tag, value)])
         except PermissionError:
             self._auth_blocked = True
+            raise
+        except NsdpError as exc:
+            if (tag == PORT_NAME_TAG and exc.result in (RESULT_TLV, RESULT_COMMAND)
+                    and exc.blamed == PORT_NAME_TAG):
+                if not self._port_name_write_unsupported:
+                    log.info("%s: %s: writing port names TLV 0xB000 is not supported (%s); "
+                             "port names will not be written", self.label, self.host, exc)
+                self._port_name_write_unsupported = True
             raise
 
     def differences(self, want, live):
@@ -1378,7 +1560,8 @@ class NetgearNsdpBackend(PolledBackend):
             log.info("translator: NOT SENT to %s: %s", self.host, "; ".join(no))
             return False
         before = self._raw
-        ops = operations(want, before, self._profile)
+        names_enabled = self._port_name_write_enabled()
+        ops = operations(want, before, self._profile, port_names=names_enabled)
         log.info("translator: %d writes for %s", len(ops), self.host)
         sent = 0
         for op in ops:
@@ -1402,7 +1585,7 @@ class NetgearNsdpBackend(PolledBackend):
         except polled.ERRORS as exc:
             log.info("translator: cannot read %s to roll back (%s)", self.host, exc)
             return None
-        rollback = restore(now, before, self._profile)
+        rollback = restore(now, before, self._profile, port_names=names_enabled)
         log.info("translator: %d rollback writes for %s", len(rollback), self.host)
         for op in rollback:
             try:

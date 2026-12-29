@@ -3,8 +3,9 @@
 > **A starting point.** It speaks Netgear's NSDP over UDP to ProSAFE Plus models: **GS108PEv2**
 > (8 ports, 32 VLANs, XOR v1 password), **GS116Ev2** (16 ports, 100 VLANs, auth v2), and **JGS516PE**
 > (expected to be firmware-identical to GS116Ev2, but untested on that model). On patched
-> GS116Ev2/JGS516PE `2.6.0.50p3` firmware the optional read-only TLVs `0x0015` (FDB) and `0xB000`
-> (port names) work; stock firmware has neither and `p2` adds only `0x0015`. Start in dry run
+> GS116Ev2/JGS516PE firmware the optional TLV `0x0015` (FDB) works, and `0xB000` (port names)
+> works read-only on `2.6.0.50p3` and read/write on active-bank `2.6.0.50p4` and later `pNN`;
+> stock firmware has neither and `p2` adds only `0x0015`. Start in dry run
 > (`NETGEAR_NSDP_APPLY=0`) and read the log before letting it change anything.
 
 `DEVICE_BACKEND=netgear_nsdp` puts a Netgear ProSAFE Plus switch behind the controller. It has no API, SNMP or
@@ -15,16 +16,18 @@ fallback: identity and port state are shown, but `read_config()` and writes are 
 `JGS516PE_GS116Ev2` firmware image, and JGS516PE is the PoE sibling sharing that image and the same NSDP
 profile (16 ports, 100 VLANs, auth-v2, Plus Utility gate, FDB TLV). The backend accepts the NSDP model string
 `JGS516PE` with the same profile, but **support for JGS516PE is untested on JGS516PE hardware** and should be
-validated there before relying on it. The optional patched `2.6.0.50p3` firmware on that shared image also
-exposes read-only port-name TLV `0xB000`; stock and `2.6.0.50p2` firmware answer it with `0x0300`.
+validated there before relying on it. On that shared image, patched `2.6.0.50p3` firmware exposes read-only
+port-name TLV `0xB000`, and patched `2.6.0.50p4` and later `pNN` add a write handler for it; writes require
+that p4+ image to be the active bank and auth-v2. Stock and `2.6.0.50p2` firmware answer `0xB000` with
+`0x0300`.
 
 ## Models and profiles
 
 | Model | Ports | Max VLANs | NSDP password | Plus Utility gate | Port admin (`0x9400`) | LAG state (`0x8800`) | FDB TLV `0x0015` | Port names (`0xB000`) |
 |---|---:|---:|---|---|---|---|---|---|
 | GS108PEv2 | 8 | 32 | XOR v1 (`0x0014 = 0x01`) | no | no | no | never queried | never queried |
-| GS116Ev2 | 16 | 100 | auth-v2 (`0x0014 = 0x11`) | yes | yes | yes | optional patched firmware | optional patched firmware (`2.6.0.50p3`, read-only display labels) |
-| JGS516PE | 16 | 100 | auth-v2 (same firmware) | yes | yes | yes | optional patched firmware; **untested hardware** | optional patched firmware (`2.6.0.50p3`, read-only display labels); **untested hardware** |
+| GS116Ev2 | 16 | 100 | auth-v2 (`0x0014 = 0x11`) | yes | yes | yes | optional patched firmware | optional patched firmware (`2.6.0.50p3` read-only; active-bank `p4+` read/write) |
+| JGS516PE | 16 | 100 | auth-v2 (same firmware) | yes | yes | yes | optional patched firmware; **untested hardware** | optional patched firmware (`2.6.0.50p3` read-only; active-bank `p4+` read/write); **untested hardware** |
 
 The NSDP model string (`0x0001`) must match one of these profiles. Unknown models get
 the read-only fallback. The GS108PEv2 has no web UI, API, SNMP or command line;
@@ -45,7 +48,8 @@ the NSDP protocol is the only management surface used on these switches.
   link/speed, `0x1000` counters, `0x2000` VLAN mode, `0x2800` VLAN membership,
   `0x3000` PVIDs, `0x6000` port count, `0x6400` max VLANs, `0x6800` IGMP,
   `0x7400` supported-TLV bitmap, `0x8800` LAGs, `0x9400` port admin, `0xf800`
-  Plus Utility state, and on patched firmware `0x0015` FDB and `0xB000` port names.
+  Plus Utility state, and on patched firmware `0x0015` FDB and `0xB000` port names
+  (`0xB000` is also writable on active-bank `p4+` firmware).
 - GS108PEv2 type-only quirk: empty values for tags `0x0009`, `0x000a`,
   `0x0010`, `0x0011`, `0x0012`, `0x0800`, `0x3c00`, `0x4000`, `0x4400`,
   `0x4800`, `0x8000`, `0x8400`, `0x8800`, `0x8c00` are emitted as a bare
@@ -54,7 +58,7 @@ the NSDP protocol is the only management surface used on these switches.
 - Read batches must contain only tags supported by the detected model: one
   unsupported tag fails the whole request with `0x0300`. The `0x7400` bitmap is
   diagnostic and is never used as a write-security gate.
-- Port-name bulk read (patched GS116Ev2/JGS516PE `2.6.0.50p3` only): a separate
+- Port-name bulk read (patched GS116Ev2/JGS516PE `2.6.0.50p3+`): a separate
   `READ_REQUEST` carries TLV `0xB000` with a zero-length value. The reply has one
   `0xB000` TLV per port (16 on GS116Ev2/JGS516PE); each value is `u8 port` (1..16)
   followed by the description bytes with no NUL terminator, keyed by that port byte
@@ -67,12 +71,29 @@ the NSDP protocol is the only management surface used on these switches.
   and GS108PEv2 have no `0xB000`: result `0x0300` blames `0xb000`, is logged once per
   agent run, rows fall back to `Port N`, and the probe is not sent again until
   restart. Any other failure (for example `0x0200`, malformed/incomplete reply,
-  decode error or timeout) is transient: the last complete snapshot is kept and
-  retried on later polls, with one log line per distinct message. Descriptions are decoded as UTF-8
-  with replacement, truncated at the first NUL, stripped of non-printable characters
-  and trimmed; empty descriptions fall back to `Port N`. They are display labels in
-  `port_table[].name` only (for example `uplink` or `office-ap`), never compared as
-  config, and NSDP cannot write them.
+  decode error or timeout) in `read_state()` is transient: the last complete display
+  snapshot is kept and retried on later polls, with one log line per distinct message.
+  Descriptions are decoded as UTF-8 with replacement, truncated at the first NUL,
+  stripped of non-printable characters and trimmed; empty descriptions fall back to
+  `Port N`. The display snapshot is reported in `port_table[].name` (for example
+  `uplink` or `office-ap`). It is kept separate from the raw snapshot used for
+  writes: on active-bank `p4+` firmware with auth-v2, `read_config()` queries a fresh
+  complete `0xB000` snapshot every time (propagating failures rather than reusing a
+  stale label) and compares writable names as config.
+- Port-name write (active-bank patched GS116Ev2/JGS516PE `2.6.0.50p4+` only, with
+  auth-v2): an `op=3` `WRITE_REQUEST` carries the auth-v2 token TLV `0x001a` first,
+  read from a fresh `0x0017` salt, then TLV `0xB000` with value `[port][description]`.
+  The description is 0..63 printable ASCII bytes (`0x20..0x7e`), no NUL, and the
+  total value is 1..64 bytes; a 1-byte value `[port]` clears the description. The
+  firmware persists the change and answers `0x0400` for a length error, `0x0500`
+  for a bad port/value, and `0x0300` or `0x0200` when the write is unavailable.
+  `0x0300` (or `0x0200`) blaming `0xb000` on a SET disables further name writes
+  until restart and is logged once. Write support requires the selected active bank
+  (`0x000f` = `0x01` or `0x02`, matching `0x000d`/`0x000e` present and ASCII) to be
+  `2.6.0.50p4` or later `pNN`; stock `2.6.0.50`, `p2`, `p3` (which only reads
+  `0xB000`), GS108PEv2, unknown models and non-auth-v2 schemes never write names.
+  Firmware is identified once per agent run: restart the agent after changing the
+  active firmware bank.
 - Passwords: GS108PEv2 uses legacy XOR v1 (`0x000a`, key `NtgrSmartSwitchRock`);
   GS116Ev2/JGS516PE use auth-v2: read a fresh 4-byte salt (`0x0017`), then put
   the 8-byte token (`0x001a`) first in every write request. The firmware caches
@@ -86,9 +107,10 @@ the NSDP protocol is the only management surface used on these switches.
   (so an obsolete empty VLAN the switch failed to delete is not reported as
   success), and rolled back to the previous raw state on mismatch. There is no
   save step: writes persist immediately.
-- Reading the write path is deliberately limited: the backend only writes
-  `0x2800` (VLAN membership/create), `0x2c00` (delete VLAN), `0x3000` (PVID)
-  and `0x9400` (port admin on GS116Ev2/JGS516PE). It never sends VLAN mode,
+- Writing is deliberately limited: the backend only writes
+  `0x2800` (VLAN membership/create), `0x2c00` (delete VLAN), `0x3000` (PVID),
+  `0x9400` (port admin on GS116Ev2/JGS516PE) and, on active-bank patched `p4+`
+  GS116Ev2/JGS516PE, `0xB000` (port name). It never sends VLAN mode,
   reboot, factory reset, firmware upgrade, password, IP/DHCP, speed/duplex or
   arbitrary register writes.
 
@@ -101,18 +123,24 @@ contains optional firmware-patching tooling for the shared
 `JGS516PE_GS116Ev2` V2.6.0.50 image. It adds a read-only NSDP TLV `0x0015`
 that pages out raw FDB entries as compact records (`iftype`, `ifid`, `vid`,
 `mac[6]`), authenticated with a fresh auth-v2 token per page. Its
-`2.6.0.50p2` and `2.6.0.50p3` patched images are MIT-licensed tooling; they do **not** include or
-redistribute Netgear firmware and require the user to download the official
-Netgear image locally. The `2.6.0.50p3` image also adds a read-only NSDP TLV `0xB000` for port
-names. The backend queries `0x0015` and `0xB000` only on GS116Ev2/JGS516PE. On stock firmware
-`0x0015` and `0xB000` answer TLV unsupported (`0x0300`); on `p2` firmware `0x0015` works while
-`0xB000` answers `0x0300`. An unsupported tag is logged once per agent run, remembered, and not
-asked again until restart, leaving `mac_table` empty (stock) and port rows using `Port N`
-(stock/p2) without failing the inform. If a supported FDB read later fails (for example an
-authentication failure), the last good table is kept for up to 180 seconds of failed reads and then
-cleared with a log line. If a supported port-name read later fails transiently, the last complete
-snapshot is kept and retried on later polls; a malformed or incomplete reply is never used to
-update it. JGS516PE is expected to be firmware-identical but is **untested on JGS516PE hardware**.
+`2.6.0.50p2`, `2.6.0.50p3` and `2.6.0.50p4` patched images are MIT-licensed tooling; they do **not**
+include or redistribute Netgear firmware and require the user to download the official Netgear image
+locally. The `2.6.0.50p3` image adds a read-only NSDP TLV `0xB000` for port names; `2.6.0.50p4`
+and later `pNN` add its write handler. The backend queries `0x0015` and `0xB000` only on
+GS116Ev2/JGS516PE. On stock firmware `0x0015` and `0xB000` answer TLV unsupported (`0x0300`); on
+`p2` firmware `0x0015` works while `0xB000` answers `0x0300`. An unsupported tag is logged once per
+agent run, remembered, and not asked again until restart, leaving `mac_table` empty (stock) and
+port rows using `Port N` (stock/p2) without failing the inform. If a supported FDB read later fails
+(for example an authentication failure), the last good table is kept for up to 180 seconds of
+failed reads and then cleared with a log line. If a supported port-name read later fails transiently
+in `read_state()`, the last complete display snapshot is kept and retried on later polls; a
+malformed or incomplete reply is never used to update it. Port-name writes are only attempted when
+the active firmware bank (not merely the fallback version reported at startup) is a patched
+`2.6.0.50p4+` image and auth-v2 is available; `p3` remains read-only and stock/p2 cannot write
+names. If a SET of `0xB000` answers `0x0300` or `0x0200` blaming `0xB000`, the backend logs it once,
+disables name writes for the rest of the run, and strips controller names with a note. The active
+bank and firmware are read once per agent run, so restart the agent after changing firmware
+images. JGS516PE is expected to be firmware-identical but is **untested on JGS516PE hardware**.
 
 ## Preparing the switch
 
@@ -150,7 +178,8 @@ together; setting only one is a configuration error.
 **NSDP is plaintext UDP with unauthenticated reads, no encryption, integrity or session protection, and the
 switch does not isolate NSDP by VLAN** (confirmed on hardware): a host on any port can discover the switch and
 read its TLVs. The optional patched-GS116Ev2 FDB TLV `0x0015` is the exception: it validates an auth-v2 token
-per page; the patched port-name read `0xB000` is unauthenticated like the other reads. Unauthenticated reads
+per page; the patched port-name read `0xB000` is unauthenticated like the other reads, while writing
+port names uses the same credential-bearing `op=3` path with auth-v2 token `0x001a` first. Unauthenticated reads
 expose model, MAC, serial, IP config, firmware, VLAN topology, PVIDs, six counters per port, port labels and
 more.
 
@@ -183,7 +212,10 @@ The backend refuses any config that would:
   be the management VLAN; if the agent does not need it, take it off that port on the switch yourself;
 - change an uplink that UniFi cannot express: its PVID is a VLAN it carries tagged or not at all, or it is untagged in a
   second VLAN. Change that on the switch first;
-- change a port in `NETGEAR_NSDP_PROTECT`;
+- change a port in `NETGEAR_NSDP_PROTECT`, including its name (name changes are compared and protected
+  through `portcfg.diff()` like every other port setting);
+- change a port name on firmware that is not active-bank patched `2.6.0.50p4+` with auth-v2, or after the
+  switch rejected a `0xB000` write;
 - give a port no untagged VLAN (`native=None`);
 - leave VLAN 1 with no member ports, or empty/delete VLAN 1 (the backend never does either);
 - delete a VLAN used by IGMP snooping;
@@ -207,21 +239,31 @@ mismatch.
 | tagged VLANs | tagged membership in `0x2800` (`[vid][member bitmap][tagged bitmap]`, MSB-first) |
 | VLANs that exist | created on `0x2800`; a controller VLAN no port references is created empty (`0x2800 [vid][0][0]`), then emptied and deleted with `0x2c00` when no longer wanted; VLAN 1 is never emptied or deleted |
 | port disabled (GS116Ev2 only) | port admin `0x9400` (`[port][speed][flow]`): `0` disables, enabling keeps a non-zero speed code or uses Auto (`1`), and the flow byte is preserved; GS108PEv2 has no NSDP write path, so `fit()` leaves ports enabled with a note |
+| port name (active-bank patched `2.6.0.50p4+` GS116Ev2/JGS516PE only) | port-name write `0xB000` (`[port][description]`, max 63 printable ASCII bytes, 1-byte `[port]` clears); names are read from a fresh complete `0xB000` snapshot and compared as config only when the write path is enabled; rollback writes the exact original bytes |
 
 Membership is widened before PVIDs move, then narrowed, then obsolete VLANs are deleted. Each request is one
 op=3 NSDP write with the credential TLV first (`0x000a` XOR v1 on GS108PEv2; `0x001a` auth-v2 token from a fresh
-`0x0017` salt before every write on GS116Ev2) and, if possible, one config TLV. There is no save step: writes are
-expected to persist immediately (verified by reboot tests on both GS116Ev2 and GS108PEv2). Port names are
-read-only display labels on patched GS116Ev2/JGS516PE `2.6.0.50p3` firmware (TLV `0xB000`, reported only in
-`port_table[].name` and never compared as config); writing or managing port names over NSDP is still unsupported,
-and `fit()` strips controller port names with a note. Spanning tree, edge/BPDU guard, LACP, IGMP snooping management,
+`0x0017` salt before every write on GS116Ev2, including `0xB000` port-name writes) and, if possible, one config
+TLV. There is no save step: writes are expected to persist immediately (verified by reboot tests on both GS116Ev2
+and GS108PEv2). Port names are read on patched GS116Ev2/JGS516PE `2.6.0.50p3+` firmware: `p3` is read-only
+(display labels in `port_table[].name`, not config), while active-bank `2.6.0.50p4+` firmware with auth-v2
+reads and writes them as config, confirms the result with a fresh readback, and restores the exact original
+printable ASCII bytes on rollback. On the first push, seeding from the switch now includes live port names on
+`p4` firmware as it does for the other read settings. Spanning tree, edge/BPDU guard, LACP, IGMP snooping management,
 QoS, mirroring, loop protection, PoE, port speed/duplex/flow control, MAC table (except the optional patched
 `0x0015` read), LLDP and uptime are not translated. Router ports without an untagged VLAN and unusual switch states
 (for example extra untagged memberships) are reported in each port's `odd` note.
 
-`fit()` also forces `enabled=True` on models with no port-admin write (GS108PEv2 and unknown models), strips port
-names (NSDP cannot set port names; a read-only display label does not change that), and neutralizes
-edge/BPDU guard/STP/LAG/loop/priority/IGMP fields.
+`fit()` forces `enabled=True` on models with no port-admin write (GS108PEv2 and unknown models), neutralizes
+edge/BPDU guard/STP/LAG/loop/priority/IGMP fields, and strips controller port names with the note
+`NSDP cannot set port names; the name is in UniFi only` unless the active-bank patched `p4+` write path, auth-v2
+and a complete fresh `0xB000` snapshot are all available (on stock, `p2`, `p3`, GS108PEv2 and unknown models
+names are never written). When names are writable, `fit()` truncates and cleans the controller name to at most
+63 printable ASCII bytes, notes a name longer than 63 characters, and ignores (`None`) a controller default name.
+If the switch's existing description is not restorable over NSDP (not printable ASCII of at most 63 bytes before
+a NUL, for example raw UTF-8 bytes), the name is left unchanged with a note and is never cleared or overwritten,
+because the backend could not restore it on rollback. Names are decoded with NUL truncation, UTF-8 replacement,
+non-printable filtering and trimming for display only.
 
 ### Container networking
 
@@ -379,8 +421,13 @@ Hardware validation on 2026-12-25, with both lab switches (GS108PEv2 and GS116Ev
 - **Port names (2026-12-29):** on a GS116Ev2 running the patched `2.6.0.50p3` image with Plus Utility enabled,
   a bulk TLV `0xB000` read returned one TLV for each port 1..16. Non-empty descriptions matched the stock web UI
   Port Description column, and ports with empty descriptions were reported as `Port N`. On the previous `p2`
-  image, TLV `0xB000` answered `0x0300` (unsupported) while the FDB TLV `0x0015` still worked. `JGS516PE` remains
-  **untested on hardware**.
+  image, TLV `0xB000` answered `0x0300` (unsupported) while the FDB TLV `0x0015` still worked. On a GS116Ev2
+  running `2.6.0.50p4` (active bank A, p3 on bank B), the backend’s `push()` set a spare port description over
+  TLV `0xB000` with auth-v2 (one `0x001a` preamble + one `0xB000` TLV), confirmed it through a fresh readback,
+  and then cleared it through a second push and readback; the direct firmware set and clear also survived
+  reboots and the original 16 descriptions were restored. `JGS516PE` remains **untested on hardware**; the p4
+  write edge cases (unsupported SET, failed readback, partial rollback, non-restorable raw bytes) are covered by
+  the fake-responder tests in `tests/test_netgear_nsdp.py`.
 
 Not proven or not supported:
 
@@ -404,11 +451,18 @@ Not proven or not supported:
   failed reads for up to 180 seconds, then cleared and logged once. GS108PEv2 rows always have an empty
   `mac_table`. LLDP neighbour data is only the optional synthetic uplink
   entry described below; link/speed, byte counters and traffic rates still work.
-- **Port names:** patched GS116Ev2/JGS516PE `2.6.0.50p3` firmware exposes read-only port-name TLV `0xB000`;
-  the backend reports each complete snapshot in `port_table[].name` (empty descriptions fall back to `Port N`).
-  `read_config()` keeps `Port.name = None`, names are not compared as config, and NSDP cannot set or write them.
-  Stock/p2 firmware answers `0x0300` once per agent run and is not asked again until restart; transient failures
-  keep the last complete snapshot and retry on later polls. JGS516PE remains **untested on hardware**.
+- **Port names:** patched GS116Ev2/JGS516PE `2.6.0.50p3` exposes read-only port-name TLV `0xB000`, and
+  active-bank `2.6.0.50p4` and later `pNN` firmware adds a write handler for the same TLV format
+  (`[port][description]`, printable ASCII, at most 63 description bytes, 1-byte `[port]` clears). On p4+
+  with auth-v2, `read_config()` reads a fresh complete `0xB000` snapshot and compares names as config;
+  `fit()` truncates/cleans names to 63 characters, keeps non-restorable switch descriptions unchanged with
+  a note, and only writes on active-bank patched p4+ firmware. If a SET of `0xB000` is rejected with
+  `0x0300`/`0x0200` blaming `0xB000`, name writes are disabled and logged once until restart. On p3, stock
+  and p2, `read_config()` keeps `Port.name = None` and names are display-only in `port_table[].name` (empty
+  descriptions fall back to `Port N`); stock/p2 answer `0x0300` once per agent run and are not asked again
+  until restart. Transient display-read failures keep the last complete snapshot and retry on later polls;
+  firmware/bank is identified once per run, so restart the agent after changing images. JGS516PE remains
+  **untested on hardware**.
 - **Topology view:** UniFi places a switch in its topology from the inform's `lldp_table`: an entry whose
   `chassis_id` is a known device's MAC puts this switch under that device on the remote `port_id`. The GS116Ev2/JGS516PE
   have no LLDP data over NSDP, so by default `lldp_table` is empty and the switch appears unattached. To report a
@@ -422,9 +476,9 @@ Not proven or not supported:
   `DEVICE_VERSION` to the offered version to hide the badge, or use `DEVICE_ACCEPT_UPGRADE=1` to make a requested
   upgrade appear done (see `docs/protocol.md`); keep the site's auto-upgrade off. Neither changes the Netgear
   switch firmware.
-- Not translated or claimed: writing or managing port names (patched-GS116Ev2/JGS516PE `2.6.0.50p3` firmware
-  reports read-only display labels via TLV `0xB000` in `port_table[].name` only; they are not config), spanning
-  tree, edge/BPDU guard, LACP, IGMP snooping management, QoS, mirroring, loop protection, PoE, port
-  speed/duplex/flow control, resetting counters, restarting the switch, MAC table (except the optional
-  patched-GS116Ev2/JGS516PE TLV `0x0015` read), LLDP and uptime. Unknown models stay read-only (identity and port
-  state only).
+- Not translated or claimed: port-name writes except on active-bank patched `2.6.0.50p4+` GS116Ev2/JGS516PE
+  with auth-v2 (`2.6.0.50p3` reports read-only display labels via TLV `0xB000` in `port_table[].name` only;
+  stock/p2/GS108PEv2 cannot use `0xB000`), spanning tree, edge/BPDU guard, LACP, IGMP snooping management, QoS,
+  mirroring, loop protection, PoE, port speed/duplex/flow control, resetting counters, restarting the switch,
+  MAC table (except the optional patched-GS116Ev2/JGS516PE TLV `0x0015` read), LLDP and uptime. Unknown models
+  stay read-only (identity and port state only).

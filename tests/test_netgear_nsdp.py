@@ -63,10 +63,14 @@ class FakeNsdp:
     def __init__(self, model=MODEL_108, password="password", mode=4, ports=None, max_vlans=None,
                  vlans=None, pvids=None, admin=None, lags=None, links=None, plus_utility=True,
                  auth_flags=None, igmp_vid=1, igmp_enabled=1, drop_reads=0, fdb=None, active_image=1,
-                 port_names=None):
+                 port_names=None, firmware=None, firmware_b=None, port_name_write_result=None):
         self.model = model
         self.password = password
         self.active_image = active_image
+        self.firmware = firmware
+        self.firmware_b = firmware_b
+        self.port_name_write_result = port_name_write_result
+        self._last_apply_blamed = 0
         self.ports = ports if ports is not None else (16 if model in (MODEL_116, MODEL_JGS) else 8)
         self.fdb = list(fdb) if fdb is not None else None  # None: TLV 0x0015 unsupported (stock)
         if port_names is None:
@@ -173,8 +177,13 @@ class FakeNsdp:
         if tag == 0x000c:
             return 0, b"\x01"
         if tag == 0x000d:
+            if self.firmware is not None:
+                return 0, self.firmware.encode("ascii") if isinstance(self.firmware, str) else bytes(self.firmware)
             return 0, b"2.6.0.50" if self.model in (MODEL_116, MODEL_JGS) else b"1.00.12"
         if tag == 0x000e:
+            if self.firmware_b is not None:
+                return 0, (self.firmware_b.encode("ascii") if isinstance(self.firmware_b, str)
+                           else bytes(self.firmware_b))
             return 0, b"2.6.0.43" if self.model in (MODEL_116, MODEL_JGS) else b""
         if tag == 0x000f:
             return 0, bytes((self.active_image,))
@@ -309,6 +318,7 @@ class FakeNsdp:
         return nsdp.RESULT_TOKEN
 
     def _apply(self, tlvs):
+        self._last_apply_blamed = 0
         config = [(t, v) for t, v in tlvs if t not in (0x000a, 0x001a)]
         for tag, value in config:
             if tag == 0x2800:
@@ -333,6 +343,24 @@ class FakeNsdp:
                 port, speed, flow = value
                 if self.admin is not None:
                     self.admin[port] = (speed, flow)
+            elif tag == nsdp.PORT_NAME_TAG:
+                self._last_apply_blamed = tag
+                if self.port_name_write_result is not None:
+                    return self.port_name_write_result
+                if self.model == MODEL_108 or self.port_names is None:
+                    return nsdp.RESULT_TLV
+                if not 1 <= len(value) <= nsdp.PORT_NAME_MAX_VALUE:
+                    return nsdp.RESULT_LENGTH
+                port = value[0]
+                if not 1 <= port <= self.ports:
+                    return nsdp.RESULT_VALUE
+                name = value[1:].decode("utf-8", errors="replace")
+                if isinstance(self.port_names, dict):
+                    self.port_names[port] = name
+                else:
+                    while len(self.port_names) < self.ports:
+                        self.port_names.append("")
+                    self.port_names[port - 1] = name
         return 0
 
     def _handle_write(self, addr, seq, body):
@@ -350,8 +378,9 @@ class FakeNsdp:
             return self._reply(addr, 4, seq, err, nsdp.END_MARKER)
         if self.ignore_from_write is not None and n >= self.ignore_from_write:
             return self._reply(addr, 4, seq, 0, nsdp.END_MARKER)
+        self._last_apply_blamed = 0
         err = self._apply(tlvs)
-        self._reply(addr, 4, seq, err, nsdp.END_MARKER)
+        self._reply(addr, 4, seq, err, nsdp.END_MARKER, blamed=self._last_apply_blamed if err else 0)
 
     def _reply(self, addr, op, seq, result, body, blamed=0):
         header = bytearray(nsdp.pack_header(op, seq, nsdp.HOST_MAC, self.mac))
@@ -570,6 +599,46 @@ class CodecTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate port-name record for port 1"):
             nsdp.decode_port_names([bytes((1,)), bytes((1,))] + good[2:], 8)
 
+    def test_decode_port_name_bytes_preserves_raw_and_truncates_nul(self):
+        values = [
+            bytes((2,)) + b"  trim  ",
+            bytes((1,)) + b"a\x00ignored",
+            bytes((3,)) + b"caf\xc3\xa9",
+            bytes((4,)),
+        ]
+        self.assertEqual(nsdp.decode_port_name_bytes(values, 4), {
+            1: b"a", 2: b"  trim  ", 3: b"caf\xc3\xa9", 4: b"",
+        })
+        self.assertEqual(nsdp.decode_port_names(values, 4), {
+            1: "a", 2: "trim", 3: "caf\u00e9", 4: "",
+        })
+        good = [bytes((p,)) for p in range(1, 5)]
+        with self.assertRaisesRegex(ValueError, "expected 4 port-name records, got 3"):
+            nsdp.decode_port_name_bytes(good[:3], 4)
+        with self.assertRaisesRegex(ValueError, "port 5"):
+            nsdp.decode_port_name_bytes(good[:3] + [bytes((5,))], 4)
+        with self.assertRaisesRegex(ValueError, "duplicate port-name record"):
+            nsdp.decode_port_name_bytes([bytes((1,)), bytes((1,)), bytes((3,)), bytes((4,))], 4)
+        with self.assertRaisesRegex(ValueError, "longer than 64"):
+            nsdp.decode_port_name_bytes([bytes((1,)) + b"a" * 64] + good[1:], 4)
+
+    def test_port_name_restorable_and_clean_port_name(self):
+        for raw, expected in (
+                (b"", True), (b"abc", True), (b"  trailing  ", True), (b"a" * 63, True),
+                (b"a" * 63 + b"\x00\xff", True), (b"\x1f", False), (b"\x7f", False), (b"\x80", False),
+                (b"\xff", False), (b"a" * 64, False), (b"a" * 64 + b"\x00", False)):
+            with self.subTest(raw=raw):
+                self.assertIs(nsdp.port_name_restorable(raw), expected)
+        self.assertIsNone(nsdp.clean_port_name(None))
+        self.assertIsNone(nsdp.clean_port_name(""))
+        self.assertIsNone(nsdp.clean_port_name("Port 3"))
+        self.assertEqual(nsdp.clean_port_name("  uplink  "), "uplink")
+        self.assertEqual(nsdp.clean_port_name("a" * 64), "a" * 63)
+        # Truncating at 63 can end on a space; cleaning again trims it.
+        long_name = "a" * 62 + " " + "b"
+        self.assertEqual(len(long_name), 64)
+        self.assertEqual(nsdp.clean_port_name(long_name), "a" * 62)
+
     def test_fdb_page_decode_and_limits(self):
         macs = [bytes.fromhex(f"02000000{i:04x}") for i in range(1, 8)]
         records = [(1, 3, 120, macs[0]), (2, 1, 1, macs[1])]
@@ -652,6 +721,29 @@ class CodecTest(unittest.TestCase):
                          "2.6.0.50p1")
         self.assertEqual(nsdp.active_firmware_version({0x000d: b"2.6.0.50"}), "2.6.0.50")
         self.assertEqual(nsdp.active_firmware_version({0x000d: b"\xff\xfe"}), "fffe")
+
+    def test_active_bank_version(self):
+        self.assertEqual(nsdp.active_bank_version(
+            {0x000d: b"2.6.0.50p4", 0x000e: b"2.6.0.50p3", 0x000f: b"\x01"}), (1, "2.6.0.50p4"))
+        self.assertEqual(nsdp.active_bank_version(
+            {0x000d: b"2.6.0.50p3", 0x000e: b"2.6.0.50p4", 0x000f: b"\x02"}), (2, "2.6.0.50p4"))
+        for values in ({0x000d: b"2.6.0.50p4"}, {0x000d: b"2.6.0.50p4", 0x000f: b"\x03"},
+                       {0x000e: b"2.6.0.50p4", 0x000f: b"\x01"},
+                       {0x000d: b"2.6.0.50p4", 0x000f: b"\x02"},
+                       {0x000d: b"\xff", 0x000f: b"\x01"},
+                       {0x000d: b"", 0x000f: b"\x01"}):
+            with self.subTest(values=values):
+                self.assertEqual(nsdp.active_bank_version(values), (None, None))
+
+    def test_port_name_write_supported(self):
+        for version in ("2.6.0.50p4", "2.6.0.50p5", "2.6.0.50p10", "2.6.0.51p4"):
+            with self.subTest(version=version):
+                self.assertTrue(nsdp.port_name_write_supported(version))
+        for version in ("2.6.0.50", "2.6.0.50p1", "2.6.0.50p2", "2.6.0.50p3", "2.6.0.49p4",
+                        "2.6.0.50p", "2.6.0.50pX", "2.6.0.50p4x", "", "2.6.0", "v2.6.0.50p4",
+                        "2.6.0.50P4", None):
+            with self.subTest(version=version):
+                self.assertFalse(nsdp.port_name_write_supported(version))
 
     def test_profiles(self):
         self.assertEqual(nsdp.PROFILES[MODEL_108].ports, 8)
@@ -911,6 +1003,12 @@ class BackendTest(unittest.TestCase):
 
     def same108(self):
         return {i: access(1) for i in range(1, 9)}
+
+    def plain_ports(self, names=None, count=16):
+        ports = {p: {"@1": "untagged", "pvid": 1} for p in range(1, count + 1)}
+        for p, name in (names or {}).items():
+            ports[p] = {**ports[p], "name": name}
+        return ports
 
     # --- reading ------------------------------------------------------------------------------------------------
     def test_read_state_and_config_gs108(self):
@@ -1510,6 +1608,233 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.fake.op3, [])
         self.assertFalse(any(r["op"] == 3 for r in self.fake.requests))
         self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests))
+
+    def test_p4_active_bank_a_reads_and_writes_port_names(self):
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", active_image=1,
+                       port_names={1: "old-name", 2: "office-ap"})
+        rows = b.read_state()[0]
+        self.assertEqual([r["name"] for r in rows[:2]], ["old-name", "office-ap"])
+        live = b.read_config()
+        self.assertEqual((live.ports[1].name, live.ports[2].name), ("old-name", "office-ap"))
+        nets = [(1, "untagged")]
+        ports = self.plain_ports({1: "uplink"})
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        self.assertEqual(fitted.ports[1].name, "uplink")
+        self.assertIsNone(fitted.ports[2].name)   # None clears the existing office-ap label
+        self.assertFalse(any("port name" in n or "port description" in n for n in notes), notes)
+        n = len(self.fake.op3)
+        self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        writes = self.fake.op3[n:]
+        self.assertTrue(writes)
+        self.assertTrue(all(tlvs[0][0] == 0x001a for tlvs in writes))
+        self.assertEqual([tlvs[1] for tlvs in writes], [
+            (nsdp.PORT_NAME_TAG, bytes((1,)) + b"uplink"),
+            (nsdp.PORT_NAME_TAG, bytes((2,))),
+        ])
+        self.assertEqual(self.fake.port_names[1], "uplink")
+        self.assertEqual(self.fake.port_names[2], "")
+        self.assertFalse(any(tlvs[1][0] in (0x2800, 0x2c00, 0x3000, 0x9400)
+                             for tlvs in writes))
+        after = b.read_config()
+        self.assertEqual((after.ports[1].name, after.ports[2].name), ("uplink", None))
+
+    def test_p4_write_requires_selected_active_bank_firmware(self):
+        b = self.start(model=MODEL_116, active_image=2, firmware="2.6.0.50p3",
+                       firmware_b="2.6.0.50p4", port_names={1: "uplink"})
+        b._identify()
+        self.assertEqual((b._active_bank, b._firmware), (2, "2.6.0.50p4"))
+        self.assertTrue(b._port_name_write_capable())
+        self.assertEqual(b.read_config().ports[1].name, "uplink")
+
+        b2 = self.start(model=MODEL_116, active_image=2, firmware="2.6.0.50p4",
+                        firmware_b="2.6.0.50p3", port_names={1: "uplink"})
+        b2._identify()
+        self.assertEqual((b2._active_bank, b2._firmware), (2, "2.6.0.50p3"))
+        self.assertFalse(b2._port_name_write_capable())
+        n2 = len(self.fake.requests)
+        live2 = b2.read_config()
+        self.assertIsNone(live2.ports[1].name)
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests[n2:]))
+
+        b3 = self.start(model=MODEL_116, active_image=2, firmware="2.6.0.50p4",
+                        port_names={1: "uplink"})
+        orig = self.fake._tag_value
+        self.fake._tag_value = lambda tag, value=b"": (
+            (nsdp.RESULT_TLV, b"") if tag == 0x000e else orig(tag, value))
+        b3._identify()
+        self.assertEqual((b3._active_bank, b3._firmware), (None, None))
+        self.assertEqual(nsdp.active_firmware_version(b3._identity_values()), "2.6.0.50p4")
+        self.assertFalse(b3._port_name_write_capable())
+        n3 = len(self.fake.requests)
+        live3 = b3.read_config()
+        self.assertIsNone(live3.ports[1].name)
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests[n3:]))
+
+    def test_stock_and_p2_port_names_are_display_only(self):
+        for version in ("2.6.0.50", "2.6.0.50p2"):
+            with self.subTest(version=version):
+                b = self.start(model=MODEL_116, firmware=version, port_names={1: "uplink"})
+                self.assertEqual(b.read_state()[0][0]["name"], "uplink")
+                self.assertFalse(b._port_name_write_capable())
+                n = len(self.fake.requests)
+                live = b.read_config()
+                self.assertIsNone(live.ports[1].name)
+                self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", [])
+                                     for r in self.fake.requests[n:]))
+
+    def test_p3_port_names_are_read_only_and_apply_does_not_write(self):
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p3",
+                       port_names={1: "uplink", 2: "office-ap"})
+        rows = b.read_state()[0]
+        self.assertEqual((rows[0]["name"], rows[1]["name"]), ("uplink", "office-ap"))
+        self.assertFalse(b._port_name_write_capable())
+        n = len(self.fake.requests)
+        live = b.read_config()
+        self.assertIsNone(live.ports[1].name)
+        self.assertIsNone(live.ports[2].name)
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests[n:]))
+        nets = [(1, "untagged")]
+        ports = self.plain_ports({1: "uplink"})
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        self.assertIsNone(fitted.ports[1].name)
+        self.assertTrue(any("NSDP cannot set port names" in note for note in notes), notes)
+        n2 = len(self.fake.requests)
+        self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        self.assertEqual(self.fake.op3, [])
+        self.assertFalse(any(r["op"] == 3 for r in self.fake.requests[n2:]))
+        self.assertFalse(any(nsdp.PORT_NAME_TAG in r.get("tags", []) for r in self.fake.requests[n2:]))
+
+    def test_p4_port_name_set_unsupported_disables_name_writes(self):
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names={1: "old-name"},
+                       port_name_write_result=nsdp.RESULT_TLV)
+        self.assertEqual(b.read_state()[0][0]["name"], "old-name")
+        self.assertEqual(b.read_config().ports[1].name, "old-name")
+        nets = [(1, "untagged")]
+        ports = self.plain_ports({1: "new-name"})
+        with self.assertLogs("dragoman.netgear_nsdp", "INFO") as logs:
+            result = b.apply(cfg(ports, nets=nets))
+        self.assertIn(result, (False, None))
+        self.assertTrue(b._port_name_write_unsupported)
+        self.assertFalse(b._port_name_write_capable())
+        name_writes = [r for r in self.fake.requests if r["op"] == 3
+                       and any(t == nsdp.PORT_NAME_TAG for t, _ in r["tlvs"])]
+        self.assertEqual(len(name_writes), 1)
+        self.assertEqual(self.fake.port_names[1], "old-name")
+        self.assertTrue(any("writing port names TLV 0xB000 is not supported" in line for line in logs.output))
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        self.assertIsNone(fitted.ports[1].name)
+        self.assertTrue(any("NSDP cannot set port names" in note for note in notes), notes)
+        n = len(self.fake.requests)
+        self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        self.assertFalse(any(r["op"] == 3 and any(t == nsdp.PORT_NAME_TAG for t, _ in r["tlvs"])
+                             for r in self.fake.requests[n:]))
+
+    def test_p4_port_name_clear_not_confirmed_when_readback_fails(self):
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names={1: "custom-name"})
+        b.read_state()
+        orig = self.fake._tag_value
+
+        def fail_after_write(tag, req_value=b""):
+            if tag == nsdp.PORT_NAME_TAG and self.fake.total_writes > 0:
+                return nsdp.RESULT_COMMAND, b""
+            return orig(tag, req_value)
+
+        self.fake._tag_value = fail_after_write
+        nets = [(1, "untagged")]
+        ports = self.plain_ports()
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        result = b.apply(cfg(ports, nets=nets))
+        self.assertIsNot(result, True)
+        self.assertEqual(len(self.fake.op3), 1)
+        self.assertEqual(self.fake.op3[0][1], (nsdp.PORT_NAME_TAG, bytes((1,))))
+        self.assertTrue(b._differs_cfg(fitted))
+
+    def test_read_config_raises_on_fresh_port_name_read_failure(self):
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names={1: "uplink"})
+        self.assertEqual(b.read_config().ports[1].name, "uplink")
+        orig = self.fake._tag_value
+        self.fake._tag_value = lambda tag, value=b"": (
+            (nsdp.RESULT_COMMAND, b"") if tag == nsdp.PORT_NAME_TAG else orig(tag, value))
+        with self.assertRaises(nsdp.NsdpError) as cm:
+            b.read_config()
+        self.assertEqual((cm.exception.result, cm.exception.blamed),
+                         (nsdp.RESULT_COMMAND, nsdp.PORT_NAME_TAG))
+        self.assertEqual(b._port_names[1], "uplink")   # display cache kept, never returned as config
+
+    def test_partial_apply_rolls_back_vlan_and_exact_port_name_bytes(self):
+        old_names = {1: " lab-one  ", 2: "port two! "}
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names=dict(old_names))
+        b.read_state()
+        b.read_config()
+        nets = [(1, "untagged"), (120, "untagged")]
+        ports = {p: {"@1": "untagged", "@2": "exclude", "pvid": 1} for p in range(1, 17)}
+        ports[2] = {"@1": "exclude", "@2": "untagged", "pvid": 120}
+        ports[1] = {**ports[1], "name": "new-one"}
+        ports[2] = {**ports[2], "name": "new-two"}
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        ops = nsdp.operations(fitted, b._raw, b._profile, port_names=True)
+        name_indices = [i for i, op in enumerate(ops) if op[0] == "port_name"]
+        self.assertEqual([ops[i][1] for i in name_indices], [1, 2])
+        before_vlans = copy.deepcopy(self.fake.vlans)
+        before_pvids = dict(self.fake.pvids)
+        before_names = dict(self.fake.port_names)
+        self.fake.break_on_write = name_indices[1] + 1   # first name applies, second is lost
+        result = b.apply(cfg(ports, nets=nets))
+        self.assertIs(result, False)
+        self.assertEqual(self.fake.vlans, before_vlans)
+        self.assertEqual(self.fake.pvids, before_pvids)
+        self.assertEqual(self.fake.port_names, before_names)
+        name_writes = [tlvs[1][1] for tlvs in self.fake.op3
+                       if len(tlvs) > 1 and tlvs[1][0] == nsdp.PORT_NAME_TAG]
+        self.assertIn(bytes((1,)) + b"new-one", name_writes)
+        self.assertIn(bytes((1,)) + b" lab-one  ", name_writes)
+        self.assertEqual(name_writes.count(bytes((1,)) + b" lab-one  "), 1)
+
+    def test_non_restorable_existing_port_name_is_left_unchanged(self):
+        raw_label = "caf\u00e9".encode("utf-8")
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names={1: raw_label})
+        self.assertEqual(b.read_state()[0][0]["name"], "caf\u00e9")
+        live = b.read_config()
+        self.assertIsNone(live.ports[1].name)
+        nets = [(1, "untagged")]
+        ports = self.plain_ports({1: "uplink"})
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        self.assertIsNone(fitted.ports[1].name)
+        self.assertTrue(any("cannot be restored over NSDP" in note and "left unchanged" in note
+                            for note in notes), notes)
+        n = len(self.fake.op3)
+        self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        self.assertEqual(len(self.fake.op3), n)
+        self.assertEqual(self.fake.port_names[1], raw_label)
+
+    def test_64_char_name_truncates_and_cleans_to_writable_target(self):
+        long_name = "a" * 62 + " " + "b"
+        target = "a" * 62
+        self.assertEqual(len(long_name), 64)
+        self.assertEqual(nsdp.clean_port_name(long_name), target)
+        b = self.start(model=MODEL_116, firmware="2.6.0.50p4", port_names={})
+        b.read_state()
+        b.read_config()
+        nets = [(1, "untagged")]
+        ports = self.plain_ports({1: long_name})
+        want, notes = self.want_config(ports, nets=nets)
+        fitted = b.fit(want, notes)
+        self.assertEqual(fitted.ports[1].name, target)
+        self.assertLessEqual(len(fitted.ports[1].name), nsdp.PORT_NAME_MAX_LEN)
+        self.assertTrue(any("63" in note and "truncated" in note for note in notes), notes)
+        n = len(self.fake.op3)
+        self.assertIs(b.apply(cfg(ports, nets=nets)), True)
+        writes = self.fake.op3[n:]
+        self.assertEqual([tlvs[1] for tlvs in writes], [
+            (nsdp.PORT_NAME_TAG, bytes((1,)) + target.encode("ascii")),
+        ])
+        self.assertEqual(self.fake.port_names[1], target)
 
     def test_read_config_refuses_vlan_modes(self):
         for mode, word in ((0, "VLAN is disabled"), (1, "port-based"), (2, "port-based"),
